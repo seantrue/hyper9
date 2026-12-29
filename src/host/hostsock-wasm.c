@@ -93,6 +93,11 @@ h9so_sendto(int fd, void *buf, long n, int dontwait, unsigned char *raddr, unsig
 }
 
 void
+h9so_senderr(void)
+{
+}
+
+void
 h9so_watchinit(void)
 {
 }

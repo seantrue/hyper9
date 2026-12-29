@@ -79,6 +79,17 @@ so_socket(int type, unsigned char *addr)
 	if(fd < 0)
 		oserror();
 
+	/*
+	 * h9: an IPv6 socket takes IPv4 too, as it does on Linux and macOS.
+	 * Windows makes it IPv6-only, so a conversation bound or announced
+	 * with no address ("*") refused a connect to 127.0.0.1. The ctl's
+	 * `sockopt v6only` still asks for the other (h9so_socket).
+	 */
+	if(family(addr) == AF_INET6){
+		one = 0;
+		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&one, sizeof(one));
+	}
+
 	one = 1;
 	if(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (char*)&one, sizeof(one)) > 0){
 		oserrstr();

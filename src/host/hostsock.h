@@ -15,6 +15,7 @@ enum {
 	H9optrcvbuf,
 	H9optsndbuf,
 	H9optv6only,
+	H9optlinger,	/* seconds a close waits for unsent data; 0 resets the connection, negative is off */
 	H9nopt,
 
 	H9optset = 1<<30,	/* an option's slot holds value|H9optset once set */
@@ -73,6 +74,9 @@ long	h9so_nread(int fd);
  */
 long	h9so_recvfrom(int fd, void *buf, long n, int peek, int dontwait, unsigned char *raddr, unsigned short *rport);
 long	h9so_sendto(int fd, void *buf, long n, int dontwait, unsigned char *raddr, unsigned short rport);
+/* Makes the host's last error the one this thread's last failed h9so_sendto
+ * had, for an oserrstr that follows: what runs between the two may change it. */
+void	h9so_senderr(void);
 
 /* The watcher: wakes pollers when one of the sockets they wait on is ready. */
 void	h9so_watchinit(void);

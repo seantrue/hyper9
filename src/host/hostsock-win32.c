@@ -62,6 +62,15 @@ applyopt(int fd, int which, int val)
 	case H9optv6only:	/* fails, harmlessly, on an IPv4 socket */
 		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (char*)&val, sizeof val);
 		break;
+	case H9optlinger:
+		{
+			struct linger l;
+
+			l.l_onoff = val >= 0;
+			l.l_linger = val >= 0 ? val : 0;
+			setsockopt(fd, SOL_SOCKET, SO_LINGER, (char*)&l, sizeof l);
+		}
+		break;
 	}
 	/* Windows sets keepalive timing per socket with an ioctl; left as advice. */
 }
@@ -88,6 +97,7 @@ static char *optnames[H9nopt] = {
 	[H9optrcvbuf] "rcvbuf",
 	[H9optsndbuf] "sndbuf",
 	[H9optv6only] "v6only",
+	[H9optlinger] "linger",
 };
 
 int
@@ -388,6 +398,8 @@ h9so_recvfrom(int fd, void *buf, long n, int peek, int dontwait, unsigned char *
 	return r;
 }
 
+static __thread int senderr;
+
 long
 h9so_sendto(int fd, void *buf, long n, int dontwait, unsigned char *raddr, unsigned short rport)
 {
@@ -425,9 +437,19 @@ h9so_sendto(int fd, void *buf, long n, int dontwait, unsigned char *raddr, unsig
 	e = WSAGetLastError();
 	if(dontwait)
 		ioctlsocket(fd, FIONBIO, &off);
-	if(r < 0)
+	if(r < 0){
+		senderr = e;
 		return -h9so_linuxerrno(e);
+	}
 	return r;
+}
+
+/* (the ioctl above, and the thread-local lookups on the way back to the
+ * caller, set the last error to "success") */
+void
+h9so_senderr(void)
+{
+	WSASetLastError(senderr);
 }
 
 enum { Nwatch = 1024 };

@@ -19,6 +19,7 @@ const dev = kern.dev;
 const chan = kern.chan;
 const sysfile = kern.sysfile;
 const linuxnet = kern.linuxnet;
+const rd = dev.rd;
 const Error = port.Error;
 const Chan = c.Chan;
 const Dir = c.Dir;
@@ -39,11 +40,12 @@ const IPaddrlen = 16;
 const KNAMELEN = c.KNAMELEN;
 
 // devip.h's protocols.
+const Eagain = 11; // h9so_linuxerrno's
 const S_TCP: c_int = 0;
 const S_UDP: c_int = 1;
 
 // src/host/hostsock.h's H9nopt: a conversation's socket options.
-const Nopt = 9;
+const Nopt = 10;
 
 // The port a UDP connect to port 0 is made to on the host: discard's.
 const discard_port: c_ushort = 9;
@@ -70,6 +72,11 @@ extern fn h9so_connect_nb(fd: c_int, raddr: [*c]u8, rport: c_ushort) c_int;
 extern fn h9so_shutdown(fd: c_int, how: [*c]u8) void;
 extern fn h9so_close(fd: c_int) void;
 extern fn h9so_setopt(fd: c_int, opts: [*c]c_int, name: [*c]u8, val: c_int) void;
+// These two return a negative errno and leave the host's own set. Declared
+// as src/kern/linuxnet.zig declares them: the result is read as an int.
+extern fn h9so_recvfrom(fd: c_int, buf: ?*anyopaque, n: c_int, peek: c_int, dontwait: c_int, raddr: ?*[IPaddrlen]u8, rport: ?*u16) c_int;
+extern fn h9so_senderr() void;
+extern fn h9so_sendto(fd: c_int, buf: ?*const anyopaque, n: c_int, dontwait: c_int, raddr: ?*const [IPaddrlen]u8, rport: u16) c_int;
 // The policy (src/kern/netcheck.zig and src/kern.zig), which doesn't raise.
 extern fn h9_net_check(op: c_int, proto: c_int, addr: [*c]u8, port: c_int) c_int;
 extern fn h9_net_lookup(proto: c_int, name: [*c]u8, port: c_int) c_int;
@@ -131,7 +138,22 @@ const Conv = struct {
     /// The machine that holds it, by its plan, or null for a kernel
     /// thread's: what `protoclone` counts against `machine_max`.
     plan: ?*const anyopaque = null,
+    /// A UDP conversation in headers mode (ip(3)'s `headers`): each read
+    /// and write of its data file starts with a Udphdr.
+    headers: bool = false,
+    /// The port sfd is bound to, once it is: `bind` and then `announce`
+    /// of the same port bind the host's socket once.
+    bound: bool = false,
+    /// A write has reported the peer's reset: later ones say the
+    /// connection is closed, as a Linux host does (Windows keeps saying
+    /// reset).
+    wreset: bool = false,
+    bport: c_ushort = 0,
 };
+
+/// ip(3)'s Udphdr, which starts every datagram of a UDP conversation in
+/// headers mode: raddr[16] laddr[16] ifcaddr[16] rport[2] lport[2].
+const Udphdrsize = 52;
 
 const Proto = struct {
     l: c.Lock,
@@ -386,6 +408,8 @@ fn ipopen(ch: *Chan, omode_: c_int) Error!*Chan {
             const lcv = p.conv[CONV(ch.qid)].?;
             var raddr: [IPaddrlen]u8 = undefined;
             var rport: c_ushort = 0;
+            // Waited for where a note ends the wait (linuxnet.sockwait).
+            try linuxnet.sockwait(&lcv.sfd, rd.In);
             const nfd = try dev.raising(&so_accept, .{ lcv.sfd, &raddr, &rport });
             const cv = (protoclone(p, upuser(), nfd) catch |e| {
                 h9so_close(nfd);
@@ -436,6 +460,8 @@ fn ipclose(ch: *Chan) Error!void {
             cc.rport = 0;
             const old_fd = cc.sfd;
             cc.sfd = -1; // not closed twice, nor watched once closed
+            cc.bound = false;
+            cc.wreset = false;
             cc.opts = @splat(0);
             c.unlock(&cc.r.lk);
             if (old_fd >= 0) h9so_close(old_fd); // closesocket on Windows
@@ -476,12 +502,46 @@ fn ipread(ch: *Chan, a: ?*anyopaque, n: c_int, offset: i64) Error!c_int {
         },
         Qdata => {
             const cv = convof(ch.qid);
-            const r = try dev.raising(&so_recv, .{ cv.sfd, a, n, @as(c_int, 0) });
-            if (r < 0) {
-                oserrstr();
-                return error.Kernel;
+            if (cv.headers) {
+                if (n < Udphdrsize) return port.kerror("short read");
+                if (cv.sfd == -1) return port.kerror("not announced");
+                const p: [*]u8 = @ptrCast(a.?);
+                var raddr: [IPaddrlen]u8 = @splat(0);
+                var rport: u16 = 0;
+                const r = while (true) {
+                    try linuxnet.sockwait(&cv.sfd, rd.In);
+                    const x = try dev.raising(&h9so_recvfrom, .{ cv.sfd, @as(?*anyopaque, p + Udphdrsize), n - Udphdrsize, @as(c_int, 0), @as(c_int, 1), @as(?*[IPaddrlen]u8, &raddr), @as(?*u16, &rport) });
+                    if (x == -Eagain) continue; // another reader took it
+                    if (x < 0) {
+                        oserrstr();
+                        return error.Kernel;
+                    }
+                    break x;
+                };
+                // A reply from the machine's resolver comes from the
+                // address the guest asked, as for a Linux recvfrom.
+                kern.netcheck.h9_net_unredirect(S_UDP, cv.sfd, &raddr, &rport);
+                @memcpy(p[0..IPaddrlen], &raddr);
+                @memcpy(p[IPaddrlen .. 2 * IPaddrlen], &cv.laddr);
+                @memcpy(p[2 * IPaddrlen .. 3 * IPaddrlen], &cv.laddr);
+                p[48] = @truncate(rport >> 8);
+                p[49] = @truncate(rport);
+                p[50] = @truncate(cv.lport >> 8);
+                p[51] = @truncate(cv.lport);
+                return r + Udphdrsize;
             }
-            return r;
+            // Waited for here, where a note ends the wait, and then
+            // asked without waiting (linuxnet.sockwait).
+            while (true) {
+                try linuxnet.sockwait(&cv.sfd, rd.In);
+                const r = try dev.raising(&h9so_recvfrom, .{ cv.sfd, a, n, @as(c_int, 0), @as(c_int, 1), @as(?*[IPaddrlen]u8, null), @as(?*u16, null) });
+                if (r == -Eagain) continue; // another reader took it
+                if (r < 0) {
+                    oserrstr();
+                    return error.Kernel;
+                }
+                return r;
+            }
         },
         else => return port.kerror(&port.Eperm),
     }
@@ -502,8 +562,17 @@ fn mksocket(cv: *Conv, addr: *[IPaddrlen]u8) Error!void {
 
 fn setlport(cv: *Conv) Error!void {
     if (cv.restricted == 0 and cv.lport == 0) return;
+    // A conversation bound to a port (ctl `bind`) and then announced on
+    // it has its socket already: the host refuses a second bind, which
+    // failed the announce.
+    if (cv.sfd != -1 and cv.bound) {
+        if (cv.bport == cv.lport) return;
+        return port.kerror("address in use");
+    }
     try mksocket(cv, &cv.laddr);
     try dev.raising(&so_bind, .{ cv.sfd, cv.restricted, cv.lport, &cv.laddr });
+    cv.bound = true;
+    cv.bport = cv.lport;
 }
 
 fn setladdrport(cv: *Conv, str: [*:0]u8) Error!void {
@@ -540,6 +609,36 @@ fn setraddrport(cv: *Conv, str: [*:0]u8) Error!void {
     }
 }
 
+/// Refuses a TCP connect to a loopback port that one of the machine's own
+/// conversations has bound and isn't listening on. Linux answers such a
+/// connect with a reset at once. macOS drops it, and the connect failed
+/// with a timeout after about eight seconds.
+fn refuseUnheard(cv: *Conv) Error!void {
+    if (cv.p.stype != S_TCP or cv.rport == 0) return;
+    const a = &cv.raddr;
+    const v4 = std.mem.eql(u8, a[0..12], &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff });
+    const zero15: [15]u8 = @splat(0);
+    const lo6 = std.mem.eql(u8, a[0..15], &zero15) and a[15] == 1;
+    if (!(v4 and a[12] == 127) and !lo6) return;
+    const p = cv.p;
+    var bound = false;
+    c.lock(&p.l);
+    var i: usize = 0;
+    while (i < p.maxconv) : (i += 1) {
+        const x = p.conv[i] orelse break;
+        if (x == cv or x.plan != cv.plan or x.sfd == -1 or @atomicLoad(c_int, &x.r.ref, .acquire) == 0) continue;
+        if (x.lport != cv.rport) continue;
+        if (dev.streq(x.state, "Announced")) {
+            // Somebody listens there: the host decides.
+            c.unlock(&p.l);
+            return;
+        }
+        if (x.bound and x.bport == cv.rport) bound = true;
+    }
+    c.unlock(&p.l);
+    if (bound) return port.kerror("connection refused");
+}
+
 fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int {
     var n = n_;
     switch (TYPE(ch.qid)) {
@@ -564,6 +663,7 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
                     },
                     else => return port.kerror("bad args to connect"),
                 }
+                try refuseUnheard(cv);
                 try mksocket(cv, &cv.raddr);
                 // getaddrinfo, musl's and glibc's, ranks its answers by
                 // connecting a UDP socket to each and reading its source
@@ -590,6 +690,7 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
             if (dev.streq(f0, "nbconnect")) {
                 if (nf != 2) return port.kerror("bad args to nbconnect");
                 try setraddrport(cv, @ptrCast(fields[1]));
+                try refuseUnheard(cv);
                 try mksocket(cv, &cv.raddr);
                 if (try dev.raising(&h9so_connect_nb, .{ cv.sfd, &cv.raddr, cv.rport }) == 0)
                     cv.state = "Established"
@@ -610,6 +711,8 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
                 if (cv.p.stype != S_UDP) return port.kerror("not a datagram conversation");
                 const old_fd = cv.sfd;
                 cv.sfd = -1;
+                cv.bound = false;
+                cv.wreset = false;
                 if (old_fd >= 0) h9so_close(old_fd);
                 cv.laddr = @splat(0);
                 cv.lport = 0;
@@ -623,6 +726,21 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
                 if (nf != 2) return port.kerror("bad args to shutdown");
                 if (cv.sfd == -1) return port.kerror("not connected");
                 try dev.raising(&h9so_shutdown, .{ cv.sfd, fields[1] });
+                return n;
+            }
+            // ip(3)'s hangup: the connection is over in both directions,
+            // for this end and its peer. The host's socket stays until
+            // the conversation closes, so reads find the end of the
+            // data and writes fail.
+            if (dev.streq(f0, "hangup")) {
+                if (nf != 1) return port.kerror("bad args to hangup");
+                if (cv.sfd != -1) {
+                    var how = "rdwr".*;
+                    // Not connected is no error here: there's nothing to end.
+                    dev.raising(&h9so_shutdown, .{ cv.sfd, @as([*c]u8, &how) }) catch {};
+                    linuxnet.h9_pollwake();
+                }
+                cv.state = "Hungup";
                 return n;
             }
             // Socket options, kept for a socket made later.
@@ -649,6 +767,15 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
                 cv.state = "Announced";
                 return n;
             }
+            // ip(3)'s headers mode, for a UDP conversation that talks to
+            // many peers: a read gives a datagram after a Udphdr that
+            // says where it came from, and a write sends the datagram
+            // after its Udphdr to the address the header names.
+            if (dev.streq(f0, "headers")) {
+                if (cv.p.stype != S_UDP) return port.kerror("bad control message");
+                cv.headers = true;
+                return n;
+            }
             if (dev.streq(f0, "bind")) {
                 if (nf != 2) return port.kerror("bad args to bind");
                 cv.lport = @truncate(@as(c_uint, @bitCast(c.atoi(fields[1]))));
@@ -661,12 +788,59 @@ fn ipwrite(ch: *Chan, a: ?*const anyopaque, n_: c_int, offset: i64) Error!c_int 
             const cv = convof(ch.qid);
             // A probe-only connect sends nothing.
             if (h9_net_send(cv.sfd) < 0) return port.kerror(&port.Eperm);
-            const r = try dev.raising(&so_send, .{ cv.sfd, @constCast(a), n, @as(c_int, 0) });
-            if (r < 0) {
-                oserrstr();
-                return error.Kernel;
+            if (cv.headers) {
+                if (n < Udphdrsize) return port.kerror("short write");
+                if (cv.sfd == -1) return port.kerror("not announced");
+                const p: [*]const u8 = @ptrCast(a.?);
+                var to: [IPaddrlen]u8 = p[0..IPaddrlen].*;
+                var pt: c_int = (@as(c_int, p[48]) << 8) | p[49];
+                // The address is checked as a connect's is, and port 53
+                // may go to the machine's resolver, as for a Linux sendto.
+                if (h9_net_check(H9_NETCONNECT, S_UDP, &to, pt) < 0) return port.kerror(&port.Eperm);
+                if (kern.netcheck.h9_net_redirectto(S_UDP, cv.sfd, &to, &pt) < 0) return port.kerror(&port.Eperm);
+                const r = while (true) {
+                    try linuxnet.sockwait(&cv.sfd, rd.Out);
+                    const x = try dev.raising(&h9so_sendto, .{ cv.sfd, @as(?*const anyopaque, p + Udphdrsize), n - Udphdrsize, @as(c_int, 1), @as(?*const [IPaddrlen]u8, &to), @as(u16, @truncate(@as(c_uint, @bitCast(pt)))) });
+                    if (x == -Eagain) continue;
+                    if (x < 0) {
+                        h9so_senderr();
+                        oserrstr();
+                        return error.Kernel;
+                    }
+                    break x;
+                };
+                return r + Udphdrsize;
             }
-            return r;
+            // Sent as the connection takes it, waiting for room here,
+            // where a note ends the wait (linuxnet.sockwait). A note that
+            // comes after part of a stream's write went out ends the
+            // write short, with the count that went: the rest isn't
+            // lost, and what went isn't sent twice by a caller that
+            // writes again.
+            const p: [*]const u8 = @ptrCast(a.?);
+            var done: c_int = 0;
+            while (done < n or n == 0) {
+                linuxnet.sockwait(&cv.sfd, rd.Out) catch |e| {
+                    if (done > 0) return done;
+                    return e;
+                };
+                const r = try dev.raising(&h9so_sendto, .{ cv.sfd, @as(?*const anyopaque, p + @as(usize, @intCast(done))), n - done, @as(c_int, 1), @as(?*const [IPaddrlen]u8, null), @as(u16, 0) });
+                if (r == -Eagain) continue;
+                if (r < 0) {
+                    if (done > 0) return done;
+                    if (r == -104) { // ECONNRESET
+                        if (cv.wreset) return port.kerror("Broken pipe");
+                        cv.wreset = true;
+                    }
+                    h9so_senderr();
+                    oserrstr();
+                    return error.Kernel;
+                }
+                done += r;
+                // A datagram goes whole or not at all.
+                if (cv.p.stype != S_TCP or n == 0) break;
+            }
+            return done;
         },
         else => return port.kerror(&port.Eperm),
     }
@@ -733,6 +907,9 @@ fn protoclone(p: *Proto, user: [*:0]const u8, nfd: c_int) Error!?*Conv {
     cv.lport = 0;
     cv.rport = 0;
     cv.sfd = nfd;
+    cv.headers = false;
+    cv.bound = false;
+    cv.wreset = false;
     cv.ctime = @bitCast(c.seconds());
     c.unlock(&cv.r.lk);
     return cv;

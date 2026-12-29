@@ -235,6 +235,35 @@ pub fn ipwatch(ch: *Chan, ev: c_int, w: *rd.Watch, wk: *rd.Waker) void {
     h9so_watch(s, ev, w);
 }
 
+/// Sleeps until the host socket sfd.* is ready for ev, or has an error
+/// or a hangup, or is gone (-1). A 9front process's read, write, or
+/// listen on a conversation waits here and not in the host's call, so a
+/// note ends the wait (Eintr), as it ends one on a 9front /net: blocked
+/// in the host's recv or send, the process got its notes only once the
+/// call returned.
+pub fn sockwait(sfd: *const c_int, ev: c_int) Error!void {
+    var sl: rd.Sleeper = .{};
+    var w: rd.Watch = .{};
+    while (true) {
+        const s = sfd.*;
+        if (s < 0 or h9so_ready(s, ev | rd.Err | rd.Hup) != 0)
+            return;
+        sl.arm();
+        rd.add(&hostwatch, &w, &sl.waker);
+        h9so_watchinit();
+        w.unhook = ipunhook;
+        h9so_watch(s, ev, &w);
+        // Asked again with the watch on: a change since the first answer
+        // has fired it, or shows here.
+        if (h9so_ready(s, ev | rd.Err | rd.Hup) == 0)
+            _ = sl.wait(0) catch |e| {
+                rd.unwatch(&w);
+                return e;
+            };
+        rd.unwatch(&w);
+    }
+}
+
 /// Linux's struct pollfd.
 const Lpollfd = extern struct {
     fd: c_int,

@@ -91,6 +91,15 @@ applyopt(int fd, int which, int val)
 	case H9optv6only:	/* fails, harmlessly, on an IPv4 socket */
 		r = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &val, sizeof val);
 		break;
+	case H9optlinger:
+		{
+			struct linger l;
+
+			l.l_onoff = val >= 0;
+			l.l_linger = val >= 0 ? val : 0;
+			r = setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof l);
+		}
+		break;
 	}
 	USED(r);	/* an option the host refuses is only advice */
 }
@@ -117,6 +126,7 @@ static char *optnames[H9nopt] = {
 	[H9optrcvbuf] "rcvbuf",
 	[H9optsndbuf] "sndbuf",
 	[H9optv6only] "v6only",
+	[H9optlinger] "linger",
 };
 
 int
@@ -380,13 +390,15 @@ h9so_recvfrom(int fd, void *buf, long n, int peek, int dontwait, unsigned char *
 	return r;
 }
 
+static __thread int senderr;
+
 long
 h9so_sendto(int fd, void *buf, long n, int dontwait, unsigned char *raddr, unsigned short rport)
 {
 	struct sockaddr_storage ss, me;
 	socklen_t len, mlen;
 	long r;
-	int fl;
+	int fl, e, ofl;
 
 #ifdef MSG_NOSIGNAL
 	fl = MSG_NOSIGNAL;
@@ -395,6 +407,25 @@ h9so_sendto(int fd, void *buf, long n, int dontwait, unsigned char *raddr, unsig
 #endif
 	if(dontwait)
 		fl |= MSG_DONTWAIT;
+	ofl = -1;
+#ifndef __linux__
+	/*
+	 * MSG_DONTWAIT doesn't keep a send from waiting everywhere: macOS's
+	 * sends what fits of a stream's write and then waits for room for
+	 * the rest (a 1 MB send to a peer that isn't reading never
+	 * returned). Only the socket's own O_NONBLOCK makes it return what
+	 * it sent, so it's on for the length of the call. Another thread's
+	 * call on the socket meanwhile may see EAGAIN, which each of them
+	 * (devip's reads and writes, linuxnet's) takes for not ready.
+	 */
+	if(dontwait){
+		ofl = fcntl(fd, F_GETFL);
+		if(ofl >= 0 && (ofl & O_NONBLOCK) == 0)
+			fcntl(fd, F_SETFL, ofl | O_NONBLOCK);
+		else
+			ofl = -1;
+	}
+#endif
 	if(raddr == nil)
 		r = send(fd, buf, n, fl);
 	else{
@@ -405,9 +436,39 @@ h9so_sendto(int fd, void *buf, long n, int dontwait, unsigned char *raddr, unsig
 		len = toss(&ss, me.ss_family == AF_INET6 ? AF_INET6 : (isv4(raddr) ? AF_INET : AF_INET6), raddr, rport);
 		r = sendto(fd, buf, n, fl, (struct sockaddr*)&ss, len);
 	}
-	if(r < 0)
-		return -h9so_linuxerrno(errno);
+	e = errno;
+	if(ofl >= 0)
+		fcntl(fd, F_SETFL, ofl);
+#ifndef __linux__
+	/*
+	 * The first write to a connection the peer has reset fails with
+	 * ECONNRESET on Linux and EPIPE after it. macOS and the BSDs say
+	 * EPIPE from the first, with the reset left as the socket's pending
+	 * error: take it from there, so a program hears of the reset once,
+	 * as on Linux.
+	 */
+	if(r < 0 && e == EPIPE){
+		int pe;
+		socklen_t pl;
+
+		pe = 0;
+		pl = sizeof pe;
+		if(getsockopt(fd, SOL_SOCKET, SO_ERROR, &pe, &pl) == 0 && pe == ECONNRESET)
+			e = ECONNRESET;
+	}
+#endif
+	errno = e;
+	if(r < 0){
+		senderr = e;
+		return -h9so_linuxerrno(e);
+	}
 	return r;
+}
+
+void
+h9so_senderr(void)
+{
+	errno = senderr;
 }
 
 /*
