@@ -340,7 +340,10 @@ pub const Exec = struct {
         while (e.q.pop()) |t| s.global.push(t);
         s.wake();
         e.owner.store(null, .release);
-        if (e.has_vcpu) e.vcpu.destroy();
+        if (e.has_vcpu) {
+            e.vcpu.destroy();
+            _ = s.nvcpu.fetchSub(1, .acq_rel);
+        }
         s.execEnded(e);
     }
 
@@ -428,6 +431,8 @@ pub const Sched = struct {
     monitor: ?std.Thread = null,
     /// Executors started in place of blocked ones, for the cases.
     handoffs: std.atomic.Value(u32) = .init(0),
+    /// The executors' vCPUs that exist (`Exec.has_vcpu`).
+    nvcpu: std.atomic.Value(u32) = .init(0),
 
     pub const Options = struct {
         thread_init: ?*const fn (ctx: ?*anyopaque) void = null,
@@ -881,13 +886,30 @@ fn leaseRun(l: *Lease) engine.Error!engine.Exit {
     const t = currentTask() orelse return error.HypervisorFailed;
     t.lease = l;
     if (e.s.own) return runOwn(e, l);
-    if (!e.has_vcpu) {
+    while (!e.has_vcpu) {
         // HVF binds a vCPU to the thread that makes it: this one.
-        e.vcpu = e.s.eng.createVcpu() catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfGuestMemory,
-            else => |x| x,
+        e.vcpu = e.s.eng.createVcpu() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfGuestMemory,
+            error.HypervisorFailed => {
+                // The host makes only so many vCPUs for a machine, and
+                // executors that the monitor replaced keep theirs until
+                // they're back from the kernel: with many of those (60
+                // processes exiting at once, each waiting its turn at a
+                // lock for longer than `block_ns`) the limit is reached.
+                // That isn't the machine failing. The task goes on an
+                // executor that has a vCPU, or waits here for one to be
+                // given up.
+                if (e.s.nvcpu.load(.acquire) == 0) return error.HypervisorFailed;
+                c.h9_sched_yield();
+                const e2 = current() orelse return error.HypervisorFailed;
+                if (e2 == e) e.s.io.sleep(.fromNanoseconds(tick_ns), .awake) catch {};
+                e = e2;
+                continue;
+            },
+            else => |x| return x,
         };
         e.has_vcpu = true;
+        _ = e.s.nvcpu.fetchAdd(1, .acq_rel);
     }
     const v = &e.vcpu;
     if (e.owner.load(.acquire) != l or l.home != @as(?*anyopaque, e)) {
