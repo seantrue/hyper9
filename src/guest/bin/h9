@@ -131,8 +131,9 @@ for(a in $prog){
 	tries=()
 	while(! cat $d/data && ! ~ $#tries 50) tries=($tries x)
 	st=`{cat $d/wait}
-	# A failed redirection would end this rc.
-	test -e /proc/$incat/note && echo kill >/proc/$incat/note
+	# A failed redirection would end this rc, and the copy can exit
+	# between the test and the open: the open is a subshell's.
+	test -e /proc/$incat/note && @{echo kill >/proc/$incat/note} >[2]/dev/null
 	wait
 	if(~ $"st 0) exit ''
 	exit $"st
