@@ -18,6 +18,7 @@ const std = @import("std");
 const port = @import("port.zig");
 const sync = @import("sync.zig");
 const dev = @import("dev.zig");
+const excl = @import("excl.zig");
 const chan = @import("chan.zig");
 const pgrp = @import("pgrp.zig");
 const devmnt = @import("devmnt.zig");
@@ -503,6 +504,40 @@ fn mountrewind(ch: *Chan) void {
     ch.nrock = 0;
 }
 
+/// h9: gives the entries of a directory read, or one stat buffer, the
+/// mount driver's letter where the file is one of the host's (`#U`), the
+/// overlay's (`#O`) or the built-in root's (`#H`). On 9front the files a
+/// program runs and edits come from a file server, so they're `M`, and
+/// programs tell a file from a device by it: APE's stat calls anything
+/// else a character device, and its sh won't run one. For 9front
+/// processes only; the kernel's own callers and the Linux layer see the
+/// device's letter.
+pub fn mountletters(op: [*]u8, n: c_int) void {
+    var p = op;
+    var left: usize = if (n > 0) @intCast(n) else 0;
+    while (left >= c.BIT16SZ + 2) {
+        const len: usize = @as(usize, c.BIT16SZ) + gbit16(p);
+        if (len > left)
+            break;
+        const letter = gbit16(p + c.BIT16SZ);
+        // An exclusive-use file whose device can't keep the bit (excl.zig).
+        const qid_at = c.BIT16SZ + c.BIT16SZ + c.BIT32SZ;
+        if ((letter == 'U' or letter == 'e') and len >= qid_at + c.QIDSZ + c.BIT32SZ and
+            excl.has(letter, gbit32(p + c.BIT16SZ + c.BIT16SZ), gbit64(p + qid_at + 1 + c.BIT32SZ)))
+        {
+            p[qid_at] |= c.QTEXCL;
+            const m = p + qid_at + c.QIDSZ;
+            std.mem.writeInt(u32, m[0..4], gbit32(m) | c.DMEXCL, .little);
+        }
+        switch (letter) {
+            'U', 'O', 'H' => pbit16(p + c.BIT16SZ, 'M'),
+            else => {},
+        }
+        p += len;
+        left -= len;
+    }
+}
+
 /// Rewrite the results of a directory read to reflect current name
 /// space bindings and mounts. Specifically, replace directory entries
 /// for bind and mount points with the results of statting what is
@@ -634,6 +669,8 @@ pub fn chanread(ch: *Chan, p: [*]u8, n: c_int, offp: ?*i64) Error!c_int {
             nn = try dev.read(dev.of(ch), ch, p, n, ch.devoffset);
         }
         nnn = try mountfix(ch, p, nn, n);
+        if (h9_linux_inview() == 0)
+            mountletters(p, nnn);
     } else {
         nn = try dev.read(dev.of(ch), ch, p, n, off);
         nnn = nn;
@@ -904,6 +941,7 @@ pub fn remove(name: [*:0]const u8) Error!c_int {
         chan.cclose(ch);
     }
     try dev.remove(dev.of(ch), ch);
+    excl.removed(ch);
     return 0;
 }
 
@@ -919,7 +957,11 @@ fn wstatChan(ch: *Chan, d: [*]u8, nd: c_int) Error!c_int {
             return chan.namelenerror(p, @intCast(std.mem.len(p)), &port.Eismtpt);
         }
     }
-    return dev.wstat(dev.of(ch), ch, d, nd);
+    const r = try dev.wstat(dev.of(ch), ch, d, nd);
+    // h9: DMEXCL set or cleared on a file whose device can't keep it
+    const mode_at = c.BIT16SZ + c.BIT16SZ + c.BIT32SZ + c.QIDSZ;
+    if (nd >= mode_at + c.BIT32SZ) excl.wstat(ch, gbit32(d + mode_at));
+    return r;
 }
 
 pub fn wstat(name: [*:0]const u8, s: [*]u8, l: c_int) Error!c_int {

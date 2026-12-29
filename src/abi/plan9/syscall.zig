@@ -11,6 +11,7 @@ const engine = @import("../../engine.zig");
 const kern = @import("../../kern.zig");
 const gm = @import("../../guestmem.zig");
 const segment = @import("../../segment.zig");
+const itimer = @import("../linux/itimer.zig");
 
 pub const Nr = enum(u64) {
     errstr = 41,
@@ -27,6 +28,7 @@ pub const Nr = enum(u64) {
     dup = 5,
     exits = 8,
     sleep = 17,
+    alarm = 6,
     open = 14,
     create = 22,
     fd2path = 23,
@@ -148,6 +150,23 @@ fn sysNote(p: *Process, msg: [*:0]const u8) Outcome {
     _ = kern.postNote(p.pid, msg, .debug) catch {};
     kern.setErrstr("bad arg in system call");
     return fail;
+}
+
+/// A path argument, in the process's name buffer; null with the error
+/// string set if it doesn't fit there. BadAddress, which the caller makes
+/// a note, is only for a path that isn't all mapped: 9front fails the call
+/// for a long one, and the note killed a program that tried one (a test
+/// of the longest path there is).
+fn pathArg(p: *Process, va: u64) gm.Error!?[:0]u8 {
+    return pathInto(p, va, &p.name_buf);
+}
+
+fn pathInto(p: *Process, va: u64, buf: []u8) gm.Error!?[:0]u8 {
+    return p.space.string(va, buf) catch |e| {
+        p.space.read(va, buf) catch return e;
+        kern.setErrstr("name too long");
+        return null;
+    };
 }
 
 fn ok(v: anytype) Outcome {
@@ -299,12 +318,12 @@ fn serve(p: *Process, nr: Nr, a: Args) (gm.Error || std.mem.Allocator.Error)!Out
             return ok(0);
         },
         .open => {
-            const path = try p.space.string(try a.u(0), &p.name_buf);
+            const path = (try pathArg(p, try a.u(0)) orelse return fail);
             p.note("\"{s}\" {d}", .{ path, try a.int(1) });
             return result(kern.open(path, try a.int(1)));
         },
         .create => {
-            const path = try p.space.string(try a.u(0), &p.name_buf);
+            const path = (try pathArg(p, try a.u(0)) orelse return fail);
             p.note("\"{s}\" {d} {o}", .{ path, try a.int(1), try a.uint(2) });
             return result(kern.create(path, try a.int(1), try a.uint(2)));
         },
@@ -357,22 +376,25 @@ fn serve(p: *Process, nr: Nr, a: Args) (gm.Error || std.mem.Allocator.Error)!Out
             var tmp: [65536]u8 = undefined;
             const want = @min(len, tmp.len);
             const n = if (nr == .stat)
-                kern.stat(try p.space.string(try a.u(0), &p.name_buf), tmp[0..want]) catch return fail
+                kern.stat((try pathArg(p, try a.u(0)) orelse return fail), tmp[0..want]) catch return fail
             else
                 kern.fstat(fdArg(try a.int(0)) orelse return badFd(), tmp[0..want]) catch return fail;
+            // A host file's letter is the mount driver's, as a directory
+            // read's entries (mountletters in src/kern/sysfile.zig).
+            kern.mountLetters(tmp[0..@min(n, want)]);
             try p.space.write(buf, tmp[0..@min(n, want)]);
             return ok(n);
         },
-        .chdir => return result0(kern.chdir(try p.space.string(try a.u(0), &p.name_buf))),
+        .chdir => return result0(kern.chdir((try pathArg(p, try a.u(0)) orelse return fail))),
         .bind => {
-            const old = try p.space.string(try a.u(0), &p.name_buf);
-            const new = try p.space.string(try a.u(1), &p.name2_buf);
+            const old = (try pathArg(p, try a.u(0)) orelse return fail);
+            const new = try pathInto(p, try a.u(1), &p.name2_buf) orelse return fail;
             return result0(kern.bind(old, new, try a.int(2)));
         },
         .mount => {
             // mount(int fd, int afd, char *old, int flag, char *aname)
             // (design/epoch-0/devsrv.md): drawterm's sysmount, which closes fd.
-            const old = try p.space.string(try a.u(2), &p.name_buf);
+            const old = (try pathArg(p, try a.u(2)) orelse return fail);
             const spec_va = try a.u(4);
             const spec: [:0]const u8 = if (spec_va == 0) "" else try p.space.string(spec_va, &p.spec_buf);
             const flag = try a.int(3);
@@ -383,8 +405,8 @@ fn serve(p: *Process, nr: Nr, a: Args) (gm.Error || std.mem.Allocator.Error)!Out
         .unmount => {
             // unmount(char *name, char *old): name may be nil.
             const name_va = try a.u(0);
-            const name: ?[:0]const u8 = if (name_va == 0) null else try p.space.string(name_va, &p.name2_buf);
-            const old = try p.space.string(try a.u(1), &p.name_buf);
+            const name: ?[:0]const u8 = if (name_va == 0) null else try pathInto(p, name_va, &p.name2_buf) orelse return fail;
+            const old = (try pathArg(p, try a.u(1)) orelse return fail);
             p.note("\"{s}\" \"{s}\"", .{ name orelse "nil", old });
             return result0(kern.unmount(if (name) |n| n.ptr else null, old));
         },
@@ -396,14 +418,14 @@ fn serve(p: *Process, nr: Nr, a: Args) (gm.Error || std.mem.Allocator.Error)!Out
             const fd = fdArg(try a.int(0)) orelse return badFd();
             return result(kern.fauth(fd, spec));
         },
-        .remove => return result0(kern.remove(try p.space.string(try a.u(0), &p.name_buf))),
+        .remove => return result0(kern.remove((try pathArg(p, try a.u(0)) orelse return fail))),
         .wstat, .fwstat => {
             const len = try a.uint(2);
             var tmp: [65536]u8 = undefined;
             if (len > tmp.len) return fail;
             try p.space.read(try a.u(1), tmp[0..len]);
             const n = if (nr == .wstat)
-                kern.wstat(try p.space.string(try a.u(0), &p.name_buf), tmp[0..len]) catch return fail
+                kern.wstat((try pathArg(p, try a.u(0)) orelse return fail), tmp[0..len]) catch return fail
             else
                 kern.fwstat(fdArg(try a.int(0)) orelse return badFd(), tmp[0..len]) catch return fail;
             return ok(n);
@@ -411,6 +433,17 @@ fn serve(p: *Process, nr: Nr, a: Args) (gm.Error || std.mem.Allocator.Error)!Out
         .sleep => {
             p.note("{d}", .{try a.int(0)});
             return result0(kern.sleep(try a.int(0)));
+        },
+        .alarm => {
+            // alarm(ulong ms): the note "alarm" in ms milliseconds, or no
+            // alarm for 0; what was left of the last one. The timers are
+            // the kernel process's that serves Linux's (itimer.zig), each
+            // under its process's id: a process that ends with one set
+            // gets a note nobody reads.
+            p.note("{d}", .{try a.uint(0)});
+            const ms: i64 = @intCast(try a.uint(0) & 0xffffffff);
+            const old = itimer.set((@as(usize, kern.pid()) << 1) | 1, .{ .left_ns = ms * std.time.ns_per_ms }) catch return fail;
+            return ok(@divTrunc(old.left_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms));
         },
         .notify => {
             p.notify = try a.u(0);
@@ -540,7 +573,9 @@ fn semPtr(pn: segment.Space.Pin) *i32 {
 
 /// Copies exec's file name and argv out of guest memory.
 fn execArgs(p: *Process, file: u64, argp: u64, word: u64) (gm.Error || std.mem.Allocator.Error)!Outcome {
-    const path = try p.space.stringAlloc(file, p.gpa, 1024);
+    // A path too long to run fails the call (pathArg).
+    const fits = try pathArg(p, file) orelse return fail;
+    const path = try p.gpa.dupeSentinel(u8, fits, 0);
     errdefer p.gpa.free(path);
     p.note("\"{s}\"", .{path});
     var argv: std.ArrayList([:0]u8) = .empty;

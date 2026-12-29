@@ -304,6 +304,21 @@ fn h9_linux_setcputime(user: c_uint, sys: c_uint) callconv(.c) void {
     h.cputime[1] = sys;
 }
 
+/// The same for a 9front process, whose record has its waited-for
+/// children's time with its own, as 9front's pexit reports.
+/// sysfile.mountletters, for one stat buffer of a 9front process.
+fn h9_kern_mountletters(p: [*]u8, n: c_int) callconv(.c) void {
+    sysfile.mountletters(p, n);
+}
+
+fn h9_kern_setcputime(user: c_uint, sys: c_uint) callconv(.c) void {
+    const h = port.uphproc() catch return;
+    c.lock(&h.exl);
+    h.cputime[0] = user +% h.ctime[0];
+    h.cputime[1] = sys +% h.ctime[1];
+    c.unlock(&h.exl);
+}
+
 /// Sets or clears fd's close-on-exec flag.
 fn h9_linux_setcexec(fd: c_int, on: c_int) callconv(.c) c_int {
     const f: *c.Fgrp = up().fgrp;
@@ -715,6 +730,8 @@ pub fn exportC() void {
     @export(&h9_linux_syncfs, .{ .name = "h9_linux_syncfs" });
     @export(&h9_linux_sync, .{ .name = "h9_linux_sync" });
     @export(&h9_linux_setcputime, .{ .name = "h9_linux_setcputime" });
+    @export(&h9_kern_setcputime, .{ .name = "h9_kern_setcputime" });
+    @export(&h9_kern_mountletters, .{ .name = "h9_kern_mountletters" });
     @export(&h9_linux_setcexec, .{ .name = "h9_linux_setcexec" });
     @export(&h9_linux_maxfd, .{ .name = "h9_linux_maxfd" });
     @export(&h9_linux_fds, .{ .name = "h9_linux_fds" });

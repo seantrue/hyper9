@@ -22,6 +22,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const port = @import("../port.zig");
 const sync = @import("../sync.zig");
+const proc = @import("../proc.zig");
 const qio = @import("../qio.zig");
 const dev = @import("../dev.zig");
 const chan = @import("../chan.zig");
@@ -269,6 +270,8 @@ const Qsysname = 17;
 const Qsysstat = 18;
 const Qtime = 19;
 const Qzero = 20;
+const Quser = 21;
+const Qcputime = 22;
 
 const VLNUMSIZE = 22;
 const DOMLEN = 48; // authsrv.h
@@ -282,6 +285,7 @@ var consdir = [_]Dirtab{
     dev.dirtab("bintime", qd(Qbintime), 24, 0o664),
     dev.dirtab("cons", qd(Qcons), 0, 0o660),
     dev.dirtab("consctl", qd(Qconsctl), 0, 0o220),
+    dev.dirtab("cputime", qd(Qcputime), 6 * c.NUMSIZE, 0o444),
     dev.dirtab("drivers", qd(Qdrivers), 0, 0o444),
     dev.dirtab("hostdomain", qd(Qhostdomain), DOMLEN, 0o664),
     dev.dirtab("hostowner", qd(Qhostowner), 0, 0o664),
@@ -298,6 +302,7 @@ var consdir = [_]Dirtab{
     dev.dirtab("sysname", qd(Qsysname), 0, 0o664),
     dev.dirtab("sysstat", qd(Qsysstat), 0, 0o666),
     dev.dirtab("time", qd(Qtime), c.NUMSIZE + 3 * VLNUMSIZE, 0o664),
+    dev.dirtab("user", qd(Quser), 0, 0o444),
     dev.dirtab("zero", qd(Qzero), 0, 0o444),
 };
 
@@ -524,6 +529,28 @@ fn consread(ch: *Chan, va: ?*anyopaque, n: c_int, off: i64) Error!c_int {
         },
         Qsysstat => return h9_cons_sysstat(offset, buf, n), // h9
         Qpid => return h9_cons_pid(offset, buf, n), // h9
+        Quser => return readStr(off, buf, n, @ptrCast(&port.up().user)),
+        Qcputime => {
+            // cons(3): the process's user, system and real time, and its
+            // waited-for children's, in ms, each in a NUMSIZE field.
+            var t: [6]c_uint = @splat(0);
+            if (port.uphproc()) |h| {
+                if (proc.h9_proccpu) |f| if (h.aux) |x| f(x, &t[0], &t[1]);
+                t[2] = c.ticks() -% h.start;
+                c.lock(&h.exl);
+                t[3] = h.ctime[0];
+                t[4] = h.ctime[1];
+                t[5] = h.ctime[2];
+                c.unlock(&h.exl);
+            } else |_| {}
+            var all: [6 * c.NUMSIZE]u8 = undefined;
+            for (t, 0..) |v, i|
+                _ = readnum(0, all[i * c.NUMSIZE ..].ptr, c.NUMSIZE, v, c.NUMSIZE);
+            if (off >= all.len) return 0;
+            const m: usize = @intCast(@min(@as(i64, n), @as(i64, all.len) - off));
+            @memcpy(buf[0..m], all[@intCast(off)..][0..m]);
+            return @intCast(m);
+        },
         Qppid => return h9_cons_ppid(offset, buf, n), // h9
         Qsysname => {
             if (sysname == null) return 0;

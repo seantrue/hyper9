@@ -504,6 +504,9 @@ var h9_procthreads: ?*const fn (?*anyopaque, [*c]c_uint, [*c]c_uint) callconv(.c
 /// Called with the parent's nlk held, and only while its aux is set.
 var h9_wantchld: ?*const fn (?*anyopaque) callconv(.c) c_int = null;
 var h9_procsegment: ?*const fn (?*anyopaque, [*c]u8, c_int) callconv(.c) c_int = null;
+/// Set by the Zig side: the CPU time so far, user and system ms, of the
+/// calling process, whose aux this is (/dev/cputime).
+pub var h9_proccpu: ?*const fn (?*anyopaque, *c_uint, *c_uint) callconv(.c) void = null;
 var h9_stopkick: ?*const fn (?*anyopaque) callconv(.c) void = null;
 var h9_procdebug: ?*const fn (?*anyopaque, c_int, c_int, u64, ?*anyopaque, c_int) callconv(.c) c_int = null;
 
@@ -1500,6 +1503,9 @@ fn h9_kern_exit() callconv(.c) void {
                 w.next = ph.waitq;
                 ph.waitq = w;
                 ph.nwait += 1;
+                // As 9front's pexit: the child's times are its parent's
+                // children's from here.
+                for (&ph.ctime, w.time) |*t, x| t.* +%= x;
                 w_ = null;
                 _ = sync.wakeup(&ph.waitr);
             }
@@ -1733,6 +1739,7 @@ pub fn exportC() void {
     @export(&h9_procthreads, .{ .name = "h9_procthreads" });
     @export(&h9_wantchld, .{ .name = "h9_wantchld" });
     @export(&h9_procsegment, .{ .name = "h9_procsegment" });
+    @export(&h9_proccpu, .{ .name = "h9_proccpu" });
     @export(&h9_stopkick, .{ .name = "h9_stopkick" });
     @export(&h9_procdebug, .{ .name = "h9_procdebug" });
     @export(&h9_uphproc, .{ .name = "h9_uphproc" });

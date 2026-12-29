@@ -14,6 +14,7 @@ const std = @import("std");
 const port = @import("port.zig");
 const sync = @import("sync.zig");
 const dev = @import("dev.zig");
+const excl = @import("excl.zig");
 const pgrp = @import("pgrp.zig");
 const c = port.c;
 const up = port.up;
@@ -425,6 +426,7 @@ fn ccloseAt(ch_: ?*Chan, pc: usize) void {
     if (decref(&ch.ref) != 0)
         return;
 
+    excl.closed(ch);
     dev.close(dev.of(ch), ch) catch {};
     chanfree(ch);
 }
@@ -1657,6 +1659,7 @@ fn create(ch: *Chan, cnew: *?*Chan, m: *?*Mhead, nomount: bool, name: [*:0]const
     _ = incref(&nc.path.*.ref);
 
     cnew.* = try dev.create(dev.of(nc), nc, name, omode & ~@as(c_int, c.OEXCL | c.OCEXEC), perm);
+    excl.created(cnew.*.?, perm);
     if (omode & c.ORCLOSE != 0)
         cnew.*.?.flag |= c.CRCLOSE;
 }
@@ -1710,7 +1713,15 @@ fn open(cp: **Chan, nomount: bool, amode: c_int, omode: c_int) Error!void {
             // (design/epoch-0/linux-symlinks.md)
             if ((cp.*.qid.type & Qtsymlink) != 0 and h9_fs_linkwalk() != 0)
                 return port.kerror("too many symbolic links");
-            cp.* = try dev.open(dev.of(cp.*), cp.*, omode & ~@as(c_int, c.OCEXEC));
+            // h9: one open at a time of an exclusive-use file the device
+            // can't mark as one (excl.zig)
+            const was = cp.*;
+            try excl.opening(was);
+            cp.* = dev.open(dev.of(was), was, omode & ~@as(c_int, c.OCEXEC)) catch |e| {
+                excl.closed(was);
+                return e;
+            };
+            excl.opened(was, cp.*);
             if (omode & c.ORCLOSE != 0)
                 cp.*.flag |= c.CRCLOSE;
         },

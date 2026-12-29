@@ -1028,6 +1028,13 @@ fn qflow(f: *Flow) Error!void {
 
 /// Add a block to a queue, obeying flow control.
 pub fn qbwrite(q: *Queue, b: *Block) Error!c_int {
+    var queued = false;
+    return qbwriteq(q, b, &queued);
+}
+
+/// qbwrite, which also says whether the block went on the queue: it has when
+/// the error is a note that ended the wait for the queue to drain.
+fn qbwriteq(q: *Queue, b: *Block, queued: *bool) Error!c_int {
     if (q.bypass) |bypass| {
         const len = blocklen(b);
         bypass(q.arg, b);
@@ -1050,6 +1057,7 @@ pub fn qbwrite(q: *Queue, b: *Block) Error!c_int {
         return len;
     }
     const len = qaddlist(q, b);
+    queued.* = true;
 
     // Save our current position in the queue for flow control below.
     var flow: Flow = .{ .q = q, .p = q.wp };
@@ -1083,7 +1091,16 @@ pub fn qwrite(q: *Queue, vp: [*]const u8, len: c_int) Error!c_int {
         @memmove(b.wp[0..k], (p + @as(usize, @intCast(sofar)))[0..k]);
         b.wp += k;
 
-        sofar += @intCast(try qbwrite(q, b));
+        // A note that arrives while this waits for the reader ends the write,
+        // but what is on the queue by then has been written and the reader
+        // will get it: the count says so. (An error here told the writer that
+        // nothing went, and one that writes again after a note, as a POSIX
+        // program does after EINTR, sent the start of its data twice.)
+        var queued = false;
+        sofar += @intCast(qbwriteq(q, b, &queued) catch |e| {
+            if (!queued) return e;
+            return sofar + n;
+        });
         if (!(sofar < len and (q.state & Qmsg) == 0)) break;
     }
 
@@ -1784,11 +1801,13 @@ const Writer = struct {
     q: *Queue,
     done: std.atomic.Value(bool) = .init(false),
     result: ?Error = null,
+    n: c_int = -1,
 
     fn run(w: *Writer) void {
         var data: [256]u8 = @splat('w');
-        _ = qwrite(w.q, &data, data.len) catch |e| {
+        w.n = qwrite(w.q, &data, data.len) catch |e| blk: {
             w.result = e;
+            break :blk -1;
         };
         w.done.store(true, .release);
     }
@@ -1818,7 +1837,10 @@ test "a writer past the limit waits for a reader to drain the queue, and a note 
     try kt.waitAsleep(k.proc());
     sync.procinterrupt(k.proc());
     k.join();
-    try testing.expectEqual(error.Interrupted, w2.result.?);
+    // The note ends the wait, but the data was on the queue by then: the
+    // write says how much, and doesn't fail.
+    try testing.expectEqual(null, w2.result);
+    try testing.expectEqual(256, w2.n);
     try testing.expectEqual(256, qlen(q));
 
     // Non-blocking, a full queue drops writes and says they went.

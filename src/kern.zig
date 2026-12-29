@@ -414,6 +414,9 @@ const c_real = struct {
     extern var h9_procstatus: ?*const fn (?*anyopaque, [*]u8, c_int, *c_uint) callconv(.c) void;
     extern var h9_procthreads: ?*const fn (?*anyopaque, *c_uint, *c_uint) callconv(.c) void;
     extern var h9_wantchld: ?*const fn (?*anyopaque) callconv(.c) c_int;
+    extern var h9_proccpu: ?*const fn (?*anyopaque, *c_uint, *c_uint) callconv(.c) void;
+    extern fn h9_kern_setcputime(user: c_uint, sys: c_uint) void;
+    extern fn h9_kern_mountletters(p: [*]u8, n: c_int) void;
     extern var h9_procsegment: ?*const fn (?*anyopaque, [*]u8, c_int) callconv(.c) c_int;
     extern fn sysdup(fd0: c_int, fd1: c_int) c_int;
     extern fn h9_dupfrom(fd0: c_int, min: c_int, cexec: c_int) c_int;
@@ -698,6 +701,23 @@ pub fn setProcStatus(f: *const fn (?*anyopaque, [*]u8, c_int, *c_uint) callconv(
 /// status hook does.
 pub fn setProcThreads(f: *const fn (?*anyopaque, *c_uint, *c_uint) callconv(.c) void) void {
     if (available) c.h9_procthreads = f;
+}
+
+/// Sets the hook /dev/cputime calls, with the reading process's `aux`,
+/// for its CPU time so far: user and system, in ms.
+pub fn setProcCpu(f: *const fn (?*anyopaque, *c_uint, *c_uint) callconv(.c) void) void {
+    if (available) c.h9_proccpu = f;
+}
+
+/// Gives a stat buffer a 9front process is about to read the mount
+/// driver's letter and its exclusive-use bit (sysfile.mountletters).
+pub fn mountLetters(buf: []u8) void {
+    if (available) c.h9_kern_mountletters(buf.ptr, @intCast(buf.len));
+}
+
+/// The calling process's CPU time for its wait record, in ms.
+pub fn setCputime(user_ms: u64, sys_ms: u64) void {
+    if (available) c.h9_kern_setcputime(@truncate(user_ms), @truncate(sys_ms));
 }
 
 /// Sets the hook a child's exit calls, with the parent's `aux` and its

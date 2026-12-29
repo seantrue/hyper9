@@ -1126,6 +1126,7 @@ pub const Machine = struct {
         kern.setProcStatus(Proc.status);
         kern.setProcThreads(Proc.threads);
         kern.setWantChld(Proc.wantChld);
+        kern.setProcCpu(Proc.cpuTime);
         kern.setProcSegment(Proc.segments);
         kern.setStopKick(Proc.stopKick);
         kern.setProcDebug(Proc.debug);
@@ -1679,6 +1680,9 @@ pub const Machine = struct {
         /// The Linux ABI's state, while the process runs a Linux
         /// binary (design/epoch-0/linux-personality.md). Its Mm owns `as`.
         lx: ?*lsys.Process = null,
+        /// A 9front process's CPU time when it started on its thread:
+        /// what its times are counted from (a Linux one's is `lx.cpu0`).
+        cpu0: lsys.cputime.Times = .{},
         /// Set in a vfork child: its parent waits on it until the child
         /// execs or exits.
         vfork_done: ?*executor.Event = null,
@@ -1771,6 +1775,15 @@ pub const Machine = struct {
             const l = p.lx orelse return;
             tgid.* = @intCast(l.tgid());
             n.* = @intCast(l.g.count());
+        }
+
+        /// The calling process's CPU time so far, for /dev/cputime: called
+        /// on its own thread, as the reading it's a difference from was.
+        fn cpuTime(aux: ?*anyopaque, user: *c_uint, sys: *c_uint) callconv(.c) void {
+            const p: *Proc = @ptrCast(@alignCast(aux orelse return));
+            const t = lsys.cputime.thread().since(if (p.lx) |l| l.cpu0 else p.cpu0);
+            user.* = @truncate(t.user_ns / std.time.ns_per_ms);
+            sys.* = @truncate(t.sys_ns / std.time.ns_per_ms);
         }
 
         /// A Linux parent gets SIGCHLD when a child exits, unless it
@@ -1959,6 +1972,12 @@ pub const Machine = struct {
             j.lockSpin();
             p.exiting = true;
             j.lock.unlock();
+            // A 9front process's times go in its wait record, as a
+            // Linux one's do when it exits (abi/linux/sys.zig).
+            if (p.lx == null) {
+                const t = lsys.cputime.thread().since(p.cpu0);
+                kern.setCputime(t.user_ns / std.time.ns_per_ms, t.sys_ns / std.time.ns_per_ms);
+            }
             // No kick hook may run on the Proc once it's freed.
             kern.setAux(null);
             if (p.lease) |l| {
@@ -3010,7 +3029,7 @@ pub const Machine = struct {
         var u = p.ureg;
         vcpu.setUreg(&u);
         // A clone or fork child's time starts here, on its own thread.
-        if (p.lx) |l| l.cpu0 = lsys.cputime.thread();
+        if (p.lx) |l| l.cpu0 = lsys.cputime.thread() else p.cpu0 = lsys.cputime.thread();
         // A thread joins its group before its kernel process exists, so an
         // exit_group in between posts it a kill note that's lost. It looks
         // here, once it exists: a later exit_group's note reaches it.

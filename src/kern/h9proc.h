@@ -74,7 +74,8 @@ struct Hproc
 	int	setargs;	/* args was written through /proc */
 	int	hang;		/* ctl hang: exec stops the process before it runs */
 	char	exitstr[ERRMAX];
-	ulong	cputime[2];	/* user and sys ms for the wait record, set by the Linux ABI */
+	ulong	cputime[2];	/* user and sys ms for the wait record, set as the process ends */
+	ulong	ctime[3];	/* its waited-for children's user, sys and real ms, for /dev/cputime; under exl */
 	int	released;	/* h9_kern_release has run; only its own thread looks */
 	QLock	debug;		/* held to swap or drop the fgrp, pgrp and dot, and to read them from devproc */
 
