@@ -134,7 +134,7 @@ const Nfifo = 4;
 
 const Maxlinks = 40; // links followed in one walk, as Linux allows
 
-const Maxfile: i64 = (Ndirect + Perpage * Perpage) * Pgsize;
+const Maxfile: i64 = (Ndirect + Perpage * Perpage + Perpage * Perpage * Perpage) * Pgsize;
 const Copybit: u64 = 1 << 63;
 
 const Efull = "file system full";
@@ -199,6 +199,7 @@ const Node = extern struct {
     length: i64,
     direct: [Ndirect]?[*]u8,
     ind: ?[*]?[*]?[*]u8, // Perpage pointers to pages of Perpage block pointers
+    ind3: ?[*]?[*]?[*]?[*]u8, // Perpage pointers to tables like ind, for the blocks after its
     link: [*c]u8, // an Nlink's target
     excl: c_int, // a DMEXCL file that a chan has open
 };
@@ -450,21 +451,65 @@ fn blkslot(in: *Inst, n: *Node, b_: u64, alloc: bool) ?*?[*]u8 {
     if (b < Ndirect)
         return &n.direct[@intCast(b)];
     b -= Ndirect;
+    if (b < Perpage * Perpage) {
+        if (n.ind == null) {
+            if (!alloc) return null;
+            n.ind = @ptrCast(@alignCast(pgalloc(in) orelse return null));
+        }
+        return dblslot(in, n.ind.?, b, alloc);
+    }
+    // Past the double-indirect table (1 GB): a table of such tables.
+    b -= Perpage * Perpage;
+    const i_0: usize = @intCast(b / (Perpage * Perpage));
+    if (i_0 >= Perpage)
+        return null;
+    if (n.ind3 == null) {
+        if (!alloc) return null;
+        n.ind3 = @ptrCast(@alignCast(pgalloc(in) orelse return null));
+    }
+    const top = n.ind3.?;
+    if (top[i_0] == null) {
+        if (!alloc) return null;
+        top[i_0] = @ptrCast(@alignCast(pgalloc(in) orelse return null));
+    }
+    return dblslot(in, top[i_0].?, b % (Perpage * Perpage), alloc);
+}
+
+/// The slot of block b of a double-indirect table.
+fn dblslot(in: *Inst, ind: [*]?[*]?[*]u8, b: u64, alloc: bool) ?*?[*]u8 {
     const i_1: usize = @intCast(b / Perpage);
     const i_2: usize = @intCast(b % Perpage);
-    if (i_1 >= Perpage)
-        return null;
-    if (n.ind == null) {
-        if (!alloc) return null;
-        n.ind = @ptrCast(@alignCast(pgalloc(in) orelse return null));
-    }
-    const ind = n.ind.?;
     if (ind[i_1] == null) {
         if (!alloc) return null;
         ind[i_1] = @ptrCast(@alignCast(pgalloc(in) orelse return null));
     }
     const pg: [*]?[*]u8 = @ptrCast(@alignCast(ind[i_1].?));
     return &pg[i_2];
+}
+
+/// Frees the blocks at or beyond block first in a double-indirect table
+/// whose first block is base, and its pages that are then empty. Reports
+/// whether the table itself is to be freed.
+fn dbltrim(in: *Inst, ind: [*]?[*]?[*]u8, base: u64, first: u64) bool {
+    var i: u64 = 0;
+    while (i < Perpage) : (i += 1) {
+        const pgp = ind[@intCast(i)] orelse continue;
+        if (base + (i + 1) * Perpage <= first)
+            continue;
+        const pg: [*]?[*]u8 = @ptrCast(@alignCast(pgp));
+        var j: u64 = 0;
+        while (j < Perpage) : (j += 1) {
+            if (base + i * Perpage + j >= first and pg[@intCast(j)] != null) {
+                pgfree(in, pg[@intCast(j)]);
+                pg[@intCast(j)] = null;
+            }
+        }
+        if (base + i * Perpage >= first) {
+            pgfree(in, @ptrCast(pgp));
+            ind[@intCast(i)] = null;
+        }
+    }
+    return first <= base;
 }
 
 /// Frees the blocks wholly at or beyond len, and zeroes the tail of the last one.
@@ -476,28 +521,24 @@ fn trimblocks(in: *Inst, n: *Node, len: i64) void {
         n.direct[@intCast(b)] = null;
     }
     if (n.ind) |ind| {
-        var i: u64 = 0;
-        while (i < Perpage) : (i += 1) {
-            const pgp = ind[@intCast(i)] orelse continue;
-            const pg: [*]?[*]u8 = @ptrCast(@alignCast(pgp));
-            var j: u64 = 0;
-            while (j < Perpage) : (j += 1) {
-                b = Ndirect + i * Perpage + j;
-                if (b >= first and pg[@intCast(j)] != null) {
-                    pgfree(in, pg[@intCast(j)]);
-                    pg[@intCast(j)] = null;
-                }
-            }
-            if (Ndirect + (i + 1) * Perpage <= first)
-                continue;
-            if (Ndirect + i * Perpage >= first) {
-                pgfree(in, @ptrCast(ind[@intCast(i)]));
-                ind[@intCast(i)] = null;
-            }
-        }
-        if (first <= Ndirect) {
+        if (dbltrim(in, ind, Ndirect, first)) {
             pgfree(in, @ptrCast(ind));
             n.ind = null;
+        }
+    }
+    if (n.ind3) |top| {
+        const base3: u64 = Ndirect + Perpage * Perpage;
+        var i: u64 = 0;
+        while (i < Perpage) : (i += 1) {
+            const ind = top[@intCast(i)] orelse continue;
+            if (dbltrim(in, ind, base3 + i * Perpage * Perpage, first)) {
+                pgfree(in, @ptrCast(ind));
+                top[@intCast(i)] = null;
+            }
+        }
+        if (first <= base3) {
+            pgfree(in, @ptrCast(top));
+            n.ind3 = null;
         }
     }
     if (@rem(len, Pgsize) != 0) {
@@ -4138,6 +4179,14 @@ fn ovstep(o: *Ovc, nc: *Chan, name: [*c]const u8, last: bool) Error!bool {
         seterr(&port.Enonexist);
         return false;
     }
+    // Search permission, as ovopen's read permission: a 9front process
+    // doesn't walk into a directory it has no execute permission on.
+    if (o.node) |n| {
+        if (h9_fs_linkwalk() == 0 and (n.mode >> 6) & 1 == 0) {
+            seterr(&port.Eperm);
+            return false;
+        }
+    }
     const ch = if (o.node) |n| findchild(n, name) else null;
     var nn: ?*Node = null;
     var nl: ?*Chan = null;
@@ -4300,6 +4349,11 @@ fn ovopen(ch: *Chan, omode: c_int) Error!*Chan {
         if (o.node == null) {
             o.lower = try dopen(o.lower.?, OREAD);
             o.lopen = 1;
+        } else if (h9_fs_linkwalk() == 0) {
+            // A directory without read permission isn't listed, as a
+            // file without it isn't read. Not for a Linux process, which
+            // is root there and lists any directory.
+            try ovperm(o.node.?.mode, OREAD);
         }
     } else if (o.node == null and hostfs.isfifo(o.lower.?)) {
         // A host FIFO isn't copied up for a write: it has no data, and
