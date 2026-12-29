@@ -158,6 +158,12 @@ const web_skips = [_][]const u8{
     "--rc alone without rcmain.local is a plain rc",
     // It counts the native executor's host threads.
     "1000 blocked processes use 8 host threads",
+    // The web host has no #I: its only network is WebSockets.
+    "a TCP conversation is bound and then announced, and hangs up",
+    "a UDP conversation takes headers, and a TCP one doesn't",
+    "a note ends a write, a read, and a listen on a TCP conversation",
+    "a connect to a port that is bound and not listening is refused at once",
+    "the first write to a reset connection says reset, the next closed",
     // A page's static tree is fetched through the browser's cache;
     // statictree.js keeps no --index-cache.
     "--url http:// falls back to a static dotfs tree",
@@ -3208,6 +3214,160 @@ test "a UDP announce is refused under outbound [net-policy]" {
     defer r.deinit();
     try std.testing.expect(std.mem.indexOf(u8, r.err, "write error: permission denied") != null);
     try std.testing.expect(r.code != 0);
+}
+
+test "a 9front program sees host files as a file server's" {
+    const e = try env(@src());
+    // The letter is M, by stat and in a directory's entries, as on
+    // 9front, where APE takes anything else for a character device and
+    // its sh refuses to run it. Devices keep their own.
+    const r = try run(e, &.{ "--rc", "echo x > /tmp/f; ls -l /tmp/f /bin/rc /dev/null | awk '{print $2}'; ls -l /tmp | awk '{print $2}'" });
+    defer r.deinit();
+    try std.testing.expectEqualStrings("M\nc\nM\nM\n", r.out);
+}
+
+test "a directory without permission isn't listed or walked into" {
+    const e = try env(@src());
+    const r = try run(e, &.{ "--rc", "mkdir /tmp/d; echo x > /tmp/d/f; chmod 0 /tmp/d; ls /tmp/d; cat /tmp/d/f; chmod 755 /tmp/d; ls /tmp/d; cat /tmp/d/f" });
+    defer r.deinit();
+    // Neither listed nor walked into, until the permission is back.
+    try std.testing.expect(std.mem.indexOf(u8, r.err, "ls: /tmp/d: permission denied") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.err, "cat: can't open /tmp/d/f") != null);
+    try std.testing.expectEqualStrings("/tmp/d/f\nx\n", r.out);
+}
+
+test "a UDP conversation takes headers, and a TCP one doesn't" {
+    const e = try env(@src());
+    // ip(3)'s headers mode, which a program that talks to many peers
+    // over one UDP port needs (a POSIX sendto and recvfrom).
+    const r = try run(e, &.{ "--net=enable", "--rc", "<>[3] /net/udp/clone { echo 'announce 127.0.0.1!0' >[1=3] && echo headers >[1=3] && echo udp ok }; <>[3] /net/tcp/clone { echo headers >[1=3] }" });
+    defer r.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, r.out, "udp ok") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.err, "write error: bad control message") != null);
+}
+
+// tests/fixtures/alarm's programs, built in the guest as sema.c is.
+
+/// Builds `src` as `name` in a scratch directory and runs it with h9
+/// flags `flags`, expecting `want` and status 0.
+fn expectC(e: Env, comptime name: []const u8, src: []const u8, flags: []const []const u8, want: []const u8) !void {
+    return expectCArgs(e, name, "", src, flags, want);
+}
+
+/// expectC, with arguments (" a b") after the program's name.
+fn expectCArgs(e: Env, comptime name: []const u8, comptime args: []const u8, src: []const u8, flags: []const []const u8, want: []const u8) !void {
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    try buildC(e, &s, name, src);
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.appendSlice(gpa, &.{ "--sandbox", s.path, "--timeout", "60s" });
+    try argv.appendSlice(gpa, flags);
+    try argv.appendSlice(gpa, &.{ "--rc", "./" ++ name ++ args });
+    const r = try run(e, argv.items);
+    defer r.deinit();
+    errdefer std.debug.print("{s}: {s}", .{ name, r.err });
+    try std.testing.expectEqualStrings(want, r.out);
+    try std.testing.expectEqual(0, r.code);
+}
+
+test "alarm posts its note, a second replaces the first, and 0 cancels" {
+    const e = try env(@src());
+    // The call was missing, and its number killed the caller with
+    // "sys: bad sys call".
+    try expectC(e, "alarm", @embedFile("fixtures/alarm/alarm.c"), &.{}, "first 0\nleft 1\nsleep interrupted\ngot 1\ncancelled 1\ngot 1\n");
+}
+
+test "a note ends a write, a read, and a listen on a TCP conversation" {
+    const e = try env(@src());
+    // Each waited in the host's call, where a note didn't reach it: the
+    // write to a peer that wasn't reading never came back.
+    try expectC(e, "netintr", @embedFile("fixtures/alarm/netintr.c"), &.{"--net=enable"}, "write stopped 1 notes 1\nread stopped 1 notes 2\nlisten stopped 1 notes 3\n");
+}
+
+test "a shared segment's pages aren't copied for each child" {
+    const e = try env(@src());
+    // 40 children of a process with a 32 MB shared segment, in 256 MB:
+    // a fork copied the unused pages under the segment, 32 MB a child,
+    // and the sixth rfork failed.
+    try expectC(e, "shseg", @embedFile("fixtures/alarm/shseg.c"), &.{ "--memory", "256m" }, "children 40\nwrites seen 40\n");
+}
+
+test "an exclusive-use file is open once at a time on a host directory, in /env and in /tmp" {
+    const e = try env(@src());
+    // The overlay kept DMEXCL; a host file and an environment variable
+    // have no such bit, and the second open worked.
+    const one = "{s}: second open while held fails\n{s}: stat excl 1\n{s}: after close, open works, another fails\n{s}: bit cleared, two opens work\n{s}: bit set, second open fails\n";
+    const env3 = "/env: second open while held fails\n/env: stat excl 1\n/env: after close, open works, another fails\n/env: wstat: permission denied\n";
+    const want = comptime std.fmt.comptimePrint(one ++ env3 ++ one, .{ ".", ".", ".", ".", ".", "/tmp", "/tmp", "/tmp", "/tmp", "/tmp" });
+    try expectCArgs(e, "excl", " . /env /tmp", @embedFile("fixtures/alarm/excl.c"), &.{}, want);
+}
+
+test "a shared segment costs the process that attaches it its size once" {
+    const e = try env(@src());
+    // Each whole chunk of it had pages of the chunk's own beneath the
+    // segment's, never reached: 32 MB cost 64, and didn't fit in 48.
+    try expectC(e, "shseg2", @embedFile("fixtures/alarm/shseg2.c"), &.{ "--memory", "48m" }, "children wrong 0\nwrites missing 0\nnot zero 0\n");
+}
+
+test "a note that ends a pipe write leaves the count of what was written" {
+    const e = try env(@src());
+    // The write failed with "interrupted" though the pipe had taken part of
+    // it, so a writer that started again sent that part twice.
+    try expectC(e, "pipeintr", @embedFile("fixtures/alarm/pipeintr.c"), &.{}, "write stopped 1 notes 1\nread 1048576 wrong 0\n");
+}
+
+test "a path too long for a call fails it, and doesn't kill the caller" {
+    const e = try env(@src());
+    const r = try run(e, &.{ "--rc", "p=/tmp/`{awk 'BEGIN{for(i=0;i<1100;i++) printf \"x\"; exit}'}; cd $p >[2]/dev/null || echo no cd; test -e $p || echo no file; $p >[2]/dev/null || echo no exec; echo alive" });
+    defer r.deinit();
+    try std.testing.expectEqualStrings("no cd\nno file\nno exec\nalive\n", r.out);
+}
+
+test "a file in /tmp can be larger than 2 GB" {
+    const e = try env(@src());
+    // Sparse: a block at 3 GB, then read back, and a hole read as zeros.
+    const r = try run(e, &.{ "--rc", "dd -if /dev/zero -of /tmp/big -bs 1k -count 1 -oseek 3000000 >[2]/dev/null; ls -l /tmp/big | awk '{print $6}'; echo end >>/tmp/big; dd -if /tmp/big -bs 1k -iseek 3000001 >[2]/dev/null; dd -if /tmp/big -bs 1k -count 1 -iseek 1500000 >[2]/dev/null | sum | awk '{print $2}'" });
+    defer r.deinit();
+    try std.testing.expectEqualStrings("3072001024\nend\n1024\n", r.out);
+}
+
+test "a TCP conversation is bound and then announced, and hangs up" {
+    const e = try env(@src());
+    // ip(3)'s bind and hangup: an announce after a bind of the same
+    // port failed (the host's socket was bound twice), and hangup was a
+    // bad control message.
+    const r = try run(e, &.{ "--net=enable", "--rc", "<>[3]/net/tcp/clone { n=`{read <[0=3]}; echo bind 17022 >[1=3] && echo announce '*!17022' >[1=3] && sed 's/.*!//' /net/tcp/$n/local; <>[4]/net/tcp/clone { m=`{read <[0=4]}; echo connect 127.0.0.1!17022 >[1=4] && echo hello >/net/tcp/$m/data && echo hangup >[1=4] && echo hungup; echo more >/net/tcp/$m/data >[2]/dev/null || echo refused; awk '{print $3}' /net/tcp/$m/status } }" });
+    defer r.deinit();
+    // (The form of the local address is the host's: `::` on macOS, `0.0.0.0` on Linux.)
+    try std.testing.expectEqualStrings("17022\nhungup\nrefused\nHungup\n", r.out);
+}
+
+test "the first write to a reset connection says reset, the next closed" {
+    const e = try env(@src());
+    // macOS says EPIPE from the first write, where Linux says ECONNRESET
+    // once: h9 takes the reset from the socket's pending error.
+    try expectC(e, "netreset", @embedFile("fixtures/alarm/netreset.c"), &.{"--net=enable"}, "write 0: reset\nwrite 1: closed\n");
+}
+
+test "a connect to a port that is bound and not listening is refused at once" {
+    const e = try env(@src());
+    // A Linux host resets such a connect. macOS drops it, and the connect
+    // timed out after about eight seconds: h9 refuses a loopback connect
+    // to a port one of the machine's conversations holds unannounced.
+    const r = try run(e, &.{ "--net=enable", "--timeout", "30s", "--rc", "<>[3]/net/tcp/clone { echo bind 17033 >[1=3]; t0=`{date -n}; <>[4]/net/tcp/clone { echo connect 127.0.0.1!17033 >[1=4] >[2]/dev/null || echo refused }; t1=`{date -n}; if(test `{echo $t1 - $t0 | hoc} -lt 3) echo quick; echo announce '*!17033' >[1=3]; <>[4]/net/tcp/clone { echo connect 127.0.0.1!17033 >[1=4] && echo connected } }" });
+    defer r.deinit();
+    try std.testing.expectEqualStrings("refused\nquick\nconnected\n", r.out);
+}
+
+test "/dev/user names the user, and /dev/cputime and wait give a process's times" {
+    const e = try env(@src());
+    const r = try run(e, &.{ "--rc", "cmp -s /dev/user /dev/hostowner && echo user; awk '{print NF}' /dev/cputime; time rc -c 'for(k in 1 2 3 4 5 6 7 8) cat /bin/rc /bin/awk /bin/sed | sha1sum >/dev/null' >[2=1] | awk '{print ($1 != \"0.00u\")}'" });
+    defer r.deinit();
+    // The web host can't read a thread's CPU time (cputime.hostThread),
+    // so a process's times are zero there.
+    try std.testing.expectEqualStrings(if (onWeb()) "user\n6\n0\n" else "user\n6\n1\n", r.out);
 }
 
 test "--net-allow with --net=disable is a usage error [net-policy]" {

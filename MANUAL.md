@@ -778,8 +778,10 @@ me
 
 `/dev/time` is seconds, nanoseconds, clock ticks, and ticks per second, as
 text; `/dev/bintime` is the same clock as binary words, for programs.
-`/dev/drivers` lists the kernel's devices. 9front's `/dev/user` isn't served
-in h9; `$user` and `/dev/hostowner` give the same name.
+`/dev/drivers` lists the kernel's devices. `/dev/user` is the user's name,
+which `$user` and `/dev/hostowner` give too. `/dev/cputime` is the reading
+process's times in milliseconds, as in `cons(3)`: user, system and real,
+then the same three for the children it has waited for.
 
 ### 6. Namespaces
 
@@ -945,7 +947,7 @@ kernel has. `intro(3)` introduces them, and each has its own page in section
 | Name | Device | Bound at | In h9 |
 | --- | --- | --- | --- |
 | `#/` | root | | The kernel's skeleton of mount points, under the root tree |
-| `#c` | cons | `/dev` | drawterm's console device: `time`, `bintime`, `sysname`, `hostowner`, `random`, `null`, `zero`, `pid`, `ppid`, `sysstat`, and more. No `user` file. |
+| `#c` | cons | `/dev` | drawterm's console device: `time`, `bintime`, `sysname`, `hostowner`, `random`, `null`, `zero`, `pid`, `ppid`, `sysstat`, `user`, `cputime`, and more. |
 | `#y` | hcons | `/dev`, before `#c` | h9's per-machine console: `cons`, `consctl`, and `stderr`. Each machine gets its own, as `#y<id>`. |
 | `#e` | env | `/env` | 9front's environment device, one environment per group. No `#ec` (the config environment). |
 | `#d` | dup | `/fd` | Open file descriptors |
@@ -1448,6 +1450,34 @@ connect to other machines, and `9fs` mounts remote file servers.
   connections come from your host's addresses, through its routing, VPN, and
   firewall. It has `tcp`, `udp`, and `cs` only; there's no `/net/ipifc`,
   `/net/ether`, or `/net/dns`, and nothing to configure.
+- A UDP conversation takes `headers`, as in `ip(3)`: after `announce` and
+  `headers`, each read of `data` is a datagram behind a 52-byte header that
+  says where it came from, and each write sends the datagram behind its
+  header to the address the header names. Each destination is checked as a
+  `connect` to it would be.
+- `sockopt linger N` on a TCP conversation's `ctl` makes its close wait up
+  to N seconds for unsent data; `linger 0` resets the connection instead of
+  closing it, and a negative N turns lingering off.
+- `bind N` then `announce` of the same port announces the bound socket.
+- A connect to a loopback port that one of the machine's conversations has
+  bound and isn't listening on fails at once with `connection refused`, on
+  every host (macOS drops such a connect, and it timed out after about
+  eight seconds).
+- The first write to a connection the peer has reset fails with the reset,
+  and later ones with the closed connection, on every host (macOS reports
+  the closed connection from the first, and Windows the reset every time).
+- A conversation announced or bound with no address (`*`) takes IPv4
+  connections as well as IPv6 ones on every host (on Windows it took only
+  IPv6, and a connect to `127.0.0.1` was refused).
+  `hangup` on a TCP conversation's `ctl` ends the connection in both
+  directions; the conversation stays until it's closed, in state `Hungup`.
+- A note interrupts a read or a write of a conversation's `data`, and the
+  open of its `listen`, as on 9front. A write to a TCP connection that a
+  note interrupts after part of it was sent returns the count that was sent.
+- Files from the host, the overlay and the built-in root have the mount
+  driver's letter, `M`, in `ls -l` and `stat`, as files from a file server
+  do on 9front. APE programs need that: they take a file with any other
+  letter for a character device.
 - `/net/cs` is built into the device and resolves names with the host's
   resolver, so there's no `ndb/cs` or `ndb/dns` to start. `ndb/csquery`
   works against it.
@@ -2636,8 +2666,13 @@ refused with `permission denied`.
 a file with the `l` mode bit (`DMEXCL`, set by `create` or `chmod +l`) can
 be open only once at a time in the machine, as on 9front's file servers: a
 second open fails with `file is locked` until the first is closed. Host
-directories have no such bit, so it isn't kept there: a file created with it
-on a shared host path opens as often as any other.
+directories and `/env` have no such bit to keep, so for them the machine
+remembers it: a file created with the bit there, or given it with `chmod
++l`, opens once at a time (a second open fails with `exclusive use file
+already open`) and shows the bit in `ls -l`, until it's removed, the bit is
+cleared, or the machine ends. The host's file is an ordinary one: another
+machine, or the next run, doesn't see the bit, and a 9P client of `--serve`
+isn't held to it.
 
 **`/tmp`.** Every machine has its own `/tmp`, an overlay in memory over the
 root tree's empty `/tmp`, in both profiles. It's not your host's temporary

@@ -43,7 +43,7 @@ Pointers, argv, the words of the note frame, and the Tos's pointers follow the a
 
 9front's `libc/9syscall/sys.h` defines numbers 0–53; 48 and 49 are unused. The underscore entries (`_READ`, `_WRITE`, `_STAT`, `_NSEC`, and so on) are old compatibility calls that current libc doesn't use.
 
-h9 implements only the current calls, plus `_NSEC` (53), which Go's `syscall.Gettimeofday` uses ([go-compat](../design/epoch-0/go-compat.md)): as 9front's `sys_nsec`, it returns the wall time in nanoseconds in the return register on 64-bit machines, and on 386 stores it through its argument and returns 0. The others post "sys: bad sys call", as the real kernel does for unknown calls.
+h9 implements only the current calls, `alarm` among them (its timers are the kernel process's that serves the Linux ABI's, `src/abi/linux/itimer.zig`), plus `_NSEC` (53), which Go's `syscall.Gettimeofday` uses ([go-compat](../design/epoch-0/go-compat.md)): as 9front's `sys_nsec`, it returns the wall time in nanoseconds in the return register on 64-bit machines, and on 386 stores it through its argument and returns 0. The others post "sys: bad sys call", as the real kernel does for unknown calls. A path argument of 1024 bytes or more fails its call with "name too long".
 
 `mount`, `unmount`, and `fauth` are served by drawterm's `sysmount` and `sysunmount` and a `fauth` wrapper over devmnt's `mntauth` (`h9_fauth` in `src/kern/glue.zig`), so a guest mounts any 9P server it has an fd for: a posted channel, a pipe it serves itself, or a network connection the policy allowed. `mount` blocks until the server answers `Tversion` and `Tattach`, and a note interrupts it as it does any devmnt RPC.
 
