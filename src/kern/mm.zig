@@ -235,6 +235,27 @@ const Chunk = struct {
     /// chunk of their own, such as Wine's at 0x7ffe0000 beside private
     /// pages: their pages replace `mem`'s there. Sorted, not overlapping.
     overlays: std.ArrayList(Overlay) = .empty,
+    /// `pages` may be another Mm's too, since a fork: of a chunk that
+    /// overlays cover whole, whose own pages nothing reads or writes
+    /// while they do, fork leaves the child the parent's and not a copy.
+    /// Each side takes its own (`ownBase`) before an overlay there goes.
+    lent: bool = false,
+    /// `pages` isn't the chunk's own at all: it's the one overlay's, which
+    /// covered the chunk from the start (`insertOverlaid`), so that a
+    /// shared segment's chunks cost their pages once and not twice. Such a
+    /// chunk is `lent`, and its own pages, when it comes to need them
+    /// (`ownBase`), are new and zero.
+    nobase: bool = false,
+
+    /// Whether the overlays cover all of the chunk.
+    fn covered(c: *const Chunk) bool {
+        var at: u64 = 0;
+        for (c.overlays.items) |o| {
+            if (o.lo > at) return false;
+            at = @max(at, o.hi);
+        }
+        return at >= chunk_size;
+    }
 
     const Backing = struct { mem: []u8, end: u64, overlay: bool };
 
@@ -1125,6 +1146,17 @@ pub const Mm = struct {
 
     /// trimOverlays within one chunk, [lo, hi) as offsets in it.
     fn trimChunk(m: *Mm, ci: u64, c: *Chunk, lo: u64, hi: u64) Error!void {
+        // A chunk that has only its overlay's pages, losing all of the
+        // overlay, keeps those pages for its own if no other Mm has them
+        // (zeroed, below): a detach then needs no memory. Two references
+        // are this chunk's and its overlay's.
+        const keep = c.nobase and lo == 0 and hi == chunk_size and c.pages.refs.load(.acquire) <= 2;
+        if (!keep) try m.ownBase(ci, c);
+        defer if (keep) {
+            @memset(c.mem, 0);
+            c.lent = false;
+            c.nobase = false;
+        };
         {
             var changed = false;
             var i: usize = 0;
@@ -1157,6 +1189,26 @@ pub const Mm = struct {
         }
     }
 
+    /// Makes a chunk's own pages this Mm's alone, if a fork left them
+    /// shared under overlays that covered them (`Chunk.lent`), before
+    /// anything uncovers or writes them: a copy, as fork would have made,
+    /// or the pages themselves if the other side has let go. They aren't
+    /// mapped, being covered, so there's nothing to remap or shoot down.
+    fn ownBase(m: *Mm, ci: u64, c: *Chunk) Error!void {
+        if (!c.lent) return;
+        const old = c.pages;
+        if (c.nobase or old.refs.load(.acquire) > 1) {
+            const p = try m.newPages();
+            if (c.nobase) m.fillNew(ci, p.mem) else copySparse(p.mem, old.mem);
+            p.refs.store(1, .release);
+            c.pages = p;
+            c.mem = p.mem;
+            m.dropRef(old);
+        }
+        c.lent = false;
+        c.nobase = false;
+    }
+
     /// The overlay under chunk offset `off`, if any.
     fn overlayAt(c: *const Chunk, off: u64) ?*Overlay {
         for (c.overlays.items) |*o| if (off >= o.lo and off < o.hi) return o;
@@ -1168,6 +1220,7 @@ pub const Mm = struct {
     fn breakCow(m: *Mm, ci: u64, c: *Chunk, off_in: u64) Error!void {
         const off = off_in - off_in % page;
         const o = overlayAt(c, off) orelse return;
+        try m.ownBase(ci, c);
         @memcpy(c.mem[@intCast(off)..][0..page], o.pages.mem[@intCast(o.poff + (off - o.lo))..][0..page]);
         try m.trimChunk(ci, c, off, off + page);
         try m.remap(ci, c);
@@ -1268,6 +1321,36 @@ pub const Mm = struct {
             const ci = at / chunk_size;
             const cs = ci * chunk_size;
             const hi = @min(v.end, cs + chunk_size);
+            // A whole chunk of it, where there's no chunk yet: the chunk
+            // has the overlay's pages and none of its own, which nothing
+            // would reach (`Chunk.nobase`). Else a process paid twice for
+            // every whole chunk of a shared segment it attached.
+            if (at == cs and hi == cs + chunk_size and m.chunks.get(ci) == null) {
+                const mem = m.engine.allocPages(pages_per_chunk) catch return error.NoSpace;
+                const pg = m.gpa.create(Pages) catch {
+                    m.engine.freePages(mem);
+                    return error.OutOfMemory;
+                };
+                pg.* = .{ .mem = mem };
+                const c = m.addChunk(ci, pg, false) catch |e| {
+                    m.engine.freePages(mem);
+                    m.gpa.destroy(pg);
+                    return e;
+                };
+                c.lent = true;
+                c.nobase = true;
+                c.overlays.append(m.gpa, .{ .lo = 0, .hi = chunk_size, .pages = pg, .poff = 0 }) catch {
+                    // Without its overlay the chunk's pages are its own.
+                    c.lent = false;
+                    c.nobase = false;
+                    _ = pg.refs.fetchSub(1, .acq_rel);
+                    return error.OutOfMemory;
+                };
+                m.dropRuns(ci, c, 0, chunk_size);
+                try m.remap(ci, c);
+                at = hi;
+                continue;
+            }
             const c = try m.populate(at);
             try m.own(ci, c);
             try c.overlays.ensureUnusedCapacity(m.gpa, 1);
@@ -2035,14 +2118,29 @@ pub const Mm = struct {
                 }
                 continue;
             }
-            const p = try n.newPages();
-            copySparse(p.mem, c.mem);
-            const nc = n.addChunk(ci, p, false) catch |err| {
-                if (p.refs.load(.acquire) == 0) {
-                    n.engine.freePages(p.mem);
-                    n.gpa.destroy(p);
-                }
-                return err;
+            // A chunk that overlays cover whole (a 9front shared segment's,
+            // or a file mapping's) has own pages that nothing reaches:
+            // the child gets them, not a copy, and each side makes them
+            // its own if an overlay goes (`ownBase`). A copy for each
+            // cost every child of a process with a 32 MB shared segment
+            // 32 MB that it never used.
+            const lend = c.overlays.items.len != 0 and (c.lent or c.pages.refs.load(.acquire) == 1) and c.covered();
+            const nc = if (lend) blk: {
+                const x = try n.addChunk(ci, c.pages, false);
+                x.lent = true;
+                x.nobase = c.nobase;
+                c.lent = true;
+                break :blk x;
+            } else blk: {
+                const p = try n.newPages();
+                copySparse(p.mem, c.mem);
+                break :blk n.addChunk(ci, p, false) catch |err| {
+                    if (p.refs.load(.acquire) == 0) {
+                        n.engine.freePages(p.mem);
+                        n.gpa.destroy(p);
+                    }
+                    return err;
+                };
             };
             if (c.overlays.items.len == 0) continue;
             // The overlays' file pages are shared, as MAP_SHARED is.
