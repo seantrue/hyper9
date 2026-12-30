@@ -42,6 +42,9 @@ pub const Kind = enum(u3) {
     /// segattach's `memory` class: copied by rfork like the bss, or shared
     /// with RFMEM.
     memory,
+    /// A segment of the segment device's, `#g` (src/namedseg.zig,
+    /// design/named-segments.md): the device's pages, at its address.
+    named,
 };
 
 /// A mapping's segment, in its `Vma.label`: the kind, and for segattach's
@@ -51,7 +54,8 @@ pub const Label = packed struct(u8) {
     kind: u3,
     slot: u3 = 0,
     cexec: bool = false,
-    _: u1 = 0,
+    /// SG_NOEXEC: segflush never makes it executable.
+    noexec: bool = false,
 
     pub fn of(k: Kind) u8 {
         return @bitCast(Label{ .kind = @intFromEnum(k) });
@@ -67,7 +71,7 @@ pub const Label = packed struct(u8) {
     }
 
     fn extra(l: Label) bool {
-        return l.kind == @intFromEnum(Kind.shared) or l.kind == @intFromEnum(Kind.memory);
+        return l.kind == @intFromEnum(Kind.shared) or l.kind == @intFromEnum(Kind.memory) or l.kind == @intFromEnum(Kind.named);
     }
 };
 
@@ -106,6 +110,7 @@ pub fn errorString(e: SegError) []const u8 {
 /// are ignored, as 9front ignores what a class doesn't use.
 pub const SG_RONLY = 0o040;
 pub const SG_CEXEC = 0o100;
+pub const SG_NOEXEC = 0o2000;
 
 /// Slots for segattach's segments: 9front has ten, of which text, data,
 /// bss, stack and exec's temporary stack use five.
@@ -342,12 +347,14 @@ pub const Space = struct {
         out.* = @splat(null);
         var buf: [max_vmas]Vma = undefined;
         for (s.mm.labelled(&buf)) |v| {
+            // The padding beside a named segment in its chunks isn't it.
+            if (v.pad) continue;
             const l = Label.get(v).?;
             const i: usize = switch (l.kindOf()) {
                 .text => 0,
                 .data => 1,
                 .stack => 2,
-                .shared, .memory => 3 + @as(usize, l.slot),
+                .shared, .memory, .named => 3 + @as(usize, l.slot),
             };
             if (out[i]) |*g| {
                 g.lo = @min(g.lo, v.start);
@@ -428,7 +435,7 @@ pub const Space = struct {
         const kind = class orelse return error.BadArg;
         std.debug.assert(kind == .shared or kind == .memory);
         if (sp.hi - sp.lo > s.lay.seg_max) return error.NoVmem;
-        const l: Label = .{ .kind = @intFromEnum(kind), .slot = slot, .cexec = attr & SG_CEXEC != 0 };
+        const l: Label = .{ .kind = @intFromEnum(kind), .slot = slot, .cexec = attr & SG_CEXEC != 0, .noexec = attr & SG_NOEXEC != 0 };
         s.add(.{
             .start = sp.lo,
             .end = sp.hi,
@@ -436,6 +443,45 @@ pub const Space = struct {
             .shared = kind == .shared,
             .label = @bitCast(l),
         }) catch return error.NoVmem;
+        return sp.lo;
+    }
+
+    /// segattach of a named segment (src/namedseg.zig), whose span is
+    /// the device's, [va, va+len), in every process. `pages` are its
+    /// chunks' from the one holding `va`, each with a reference the
+    /// caller took: `taken` is how many the address space took over, and
+    /// the caller drops the rest. Its chunks hold nothing else, so what's
+    /// left of them beside the span must be free too.
+    pub fn segattachNamed(s: *Space, io: std.Io, attr: u32, va: u64, len: u64, pages: []*kmm.Pages, taken: *usize) SegError!u64 {
+        s.mm.opLock(io);
+        defer s.mm.opUnlock(io);
+        const sp: Span = .{ .lo = va, .hi = va + len };
+        if (sp.hi > s.lay.ustktop) return error.BadArg;
+        const slot: u3 = for (0..max_extra) |i| {
+            if (s.extraAt(i) == null) break @intCast(i);
+        } else return error.NoVmem;
+        var buf: [3 + max_extra]Span = undefined;
+        if (overlap(s.used(&buf, null), sp) != null) return error.Overlap;
+        const l: Label = .{ .kind = @intFromEnum(Kind.named), .slot = slot, .cexec = attr & SG_CEXEC != 0, .noexec = attr & SG_NOEXEC != 0 };
+        const Ctx = struct { pages: []*kmm.Pages, first: u64, taken: *usize };
+        var cx: Ctx = .{ .pages = pages, .first = va / kmm.chunk_size, .taken = taken };
+        s.mm.insertShared(.{
+            .start = sp.lo,
+            .end = sp.hi,
+            .prot = .{ .read = true, .write = attr & SG_RONLY == 0 },
+            .shared = true,
+            .label = @bitCast(l),
+        }, &cx, struct {
+            fn f(x: *Ctx, ci: u64) kmm.Error!*kmm.Pages {
+                const i: usize = @intCast(ci - x.first);
+                x.taken.* = i + 1;
+                return x.pages[i];
+            }
+        }.f) catch |e| return switch (e) {
+            // Something else of the process's is in the segment's chunks.
+            error.BadAddress => error.Overlap,
+            else => error.NoVmem,
+        };
         return sp.lo;
     }
 
@@ -458,6 +504,8 @@ pub const Space = struct {
         defer s.mm.opUnlock(io);
         const g = s.extraHolding(saddr) orelse return error.BadArg;
         if (addr == 0) return g.lo;
+        // A named segment's length is the device's.
+        if (g.label.kindOf() == .named) return error.InUse;
         if (addr < g.lo) return error.NoVmem;
         // Past the top it would overlap the stack, as on 9front.
         if (addr > s.lay.ustktop) return error.Overlap;
@@ -467,7 +515,9 @@ pub const Space = struct {
             var buf: [3 + max_extra]Span = undefined;
             if (overlap(s.used(&buf, g.label.slot), grow) != null) return error.Overlap;
             if (top - g.lo > s.lay.seg_max) return error.NoVmem;
-            s.add(.{ .start = g.hi, .end = top, .prot = g.prot, .shared = g.shared, .label = @bitCast(g.label) }) catch return error.NoVmem;
+            // What it grows into isn't executable, whatever segflush made
+            // of the rest.
+            s.add(.{ .start = g.hi, .end = top, .prot = .{ .read = g.prot.read, .write = g.prot.write }, .shared = g.shared, .label = @bitCast(g.label) }) catch return error.NoVmem;
         } else if (top < g.hi) {
             // A shared segment's pages may already be in another
             // process's syscall, so 9front refuses to shrink it.
@@ -511,24 +561,56 @@ pub const Space = struct {
     }
 
     /// segflush(va, len): checks that the span's pages are all in
-    /// segments. The caller tells the engine the span's code may have
-    /// changed.
-    pub fn segflush(s: *Space, va: u64, len: u64) SegError!void {
+    /// segments, and with `codegen` (the machine's `mem.codegen`) makes
+    /// them executable where they're data or a segattach segment without
+    /// SG_NOEXEC (design/exec-segments.md). The span is widened to chunks
+    /// and clipped to each segment, so the small flushes of a program
+    /// that generates code don't cut a mapping into pages. The stack and
+    /// text are left as they are. The caller tells the engine the span's
+    /// code may have changed; the span to tell it of is returned.
+    pub fn segflush(s: *Space, io: std.Io, va: u64, len: u64, codegen: bool) SegError!Span {
         const end = std.math.add(u64, va, len) catch return error.BadArg;
         if (end > std.math.maxInt(u64) - page) return error.BadArg;
+        s.mm.opLock(io);
+        defer s.mm.opUnlock(io);
         var from = std.mem.alignBackward(u64, va, page);
         const to = std.mem.alignForward(u64, end, page);
-        while (from < to) {
-            const g = s.segmentAt(from) orelse {
+        var out: Span = .{ .lo = from, .hi = to };
+        // Checked whole first, as 9front does, so a bad span changes nothing.
+        var at = from;
+        while (at < to) {
+            const g = s.segmentAt(at) orelse {
                 // Data's span is to its break, and the break is a page.
-                if (from >= s.mm.brk_start and from < s.mm.brk) {
-                    from = @min(s.mm.brk, to);
+                if (at >= s.mm.brk_start and at < s.mm.brk) {
+                    at = @min(s.mm.brk, to);
                     continue;
                 }
                 return error.BadArg;
             };
-            from = @min(g.hi, to);
+            at = @min(g.hi, to);
         }
+        if (!codegen) return out;
+        while (from < to) {
+            const g = s.segmentAt(from) orelse {
+                from = @min(s.mm.brk, to);
+                continue;
+            };
+            const piece_end = @min(g.hi, to);
+            const k = g.label.kindOf();
+            if ((k == .data or g.label.extra()) and !g.label.noexec) {
+                // Data's executable part stops at the break.
+                const seg_hi = if (k == .data) @min(g.hi, @max(s.mm.brk, g.lo)) else g.hi;
+                const lo = @max(g.lo, from - from % kmm.chunk_size);
+                const hi = @min(seg_hi, std.mem.alignForward(u64, piece_end, kmm.chunk_size));
+                if (lo < hi) {
+                    _ = s.mm.addExec(lo, hi, @bitCast(g.label)) catch return error.NoVmem;
+                    out.lo = @min(out.lo, lo);
+                    out.hi = @max(out.hi, hi);
+                }
+            }
+            from = piece_end;
+        }
+        return out;
     }
 
     /// /proc/n/segment, in 9front's format and slot order: the stack,
@@ -546,8 +628,10 @@ pub const Space = struct {
         if (all[0]) |t| line(&w, "Text", true, t.lo, t.hi, s.textRefs(t.lo));
         line(&w, "Data", false, s.mm.brk_start, s.mm.brk, spaces);
         for (all[3..]) |o| if (o) |g| {
-            const refs = if (g.shared) @max(spaces, s.mm.pageRefs(g.lo)) else spaces;
-            line(&w, if (g.label.kindOf() == .shared) "Shared" else "Bss", !g.prot.write, g.lo, g.hi, refs);
+            // A named segment's pages have the device's reference too.
+            const held = s.mm.pageRefs(g.lo) -| @intFromBool(g.label.kindOf() == .named);
+            const refs = if (g.shared) @max(spaces, held) else spaces;
+            line(&w, if (g.label.kindOf() == .memory) "Bss" else "Shared", !g.prot.write, g.lo, g.hi, refs);
         };
         return w.end;
     }

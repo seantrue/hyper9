@@ -12,6 +12,7 @@ const kern = @import("../../kern.zig");
 const gm = @import("../../guestmem.zig");
 const segment = @import("../../segment.zig");
 const itimer = @import("../linux/itimer.zig");
+const namedseg = @import("../../namedseg.zig");
 
 pub const Nr = enum(u64) {
     errstr = 41,
@@ -98,6 +99,9 @@ pub const Process = struct {
     space: *segment.Space,
     /// For the Mm's lock on layout changes, which RFMEM siblings share.
     io: std.Io,
+    /// The machine's `mem.codegen`: whether segflush makes memory
+    /// executable (design/exec-segments.md).
+    codegen: bool = true,
     /// The note handler from notify, or 0.
     notify: u64 = 0,
     trace: ?*std.Io.Writer = null,
@@ -468,6 +472,22 @@ fn serve(p: *Process, nr: Nr, a: Args) (gm.Error || std.mem.Allocator.Error)!Out
             const va = try a.u(2);
             const len = try a.uint(3);
             p.note("0x{x} \"{s}\" 0x{x} {d}", .{ try a.uint(0), cls, va, len });
+            // The segment device's segments first, then the classes, as
+            // 9front looks (design/named-segments.md).
+            if (kern.available and cls.len != 0) {
+                const key = namedseg.keyOf(p.engine);
+                if (namedseg.exists(key, cls)) {
+                    const attr: u32 = @truncate(try a.uint(0));
+                    const at = namedseg.attach(key, cls, kern.user(), attr & segment.SG_RONLY != 0) catch |e| {
+                        kern.setErrstr(namedseg.errorString(e));
+                        return fail;
+                    };
+                    var taken: usize = 0;
+                    defer for (at.pages[taken..]) |pg| namedseg.drop(pg);
+                    const base = p.space.segattachNamed(p.io, attr, at.va, at.len, at.pages, &taken) catch |e| return segFail(e);
+                    return .{ .ret = base };
+                }
+            }
             const kind: ?segment.Kind = if (std.mem.eql(u8, cls, "shared"))
                 .shared
             else if (std.mem.eql(u8, cls, "memory"))
@@ -494,8 +514,8 @@ fn serve(p: *Process, nr: Nr, a: Args) (gm.Error || std.mem.Allocator.Error)!Out
         },
         .segflush => {
             p.note("0x{x} {d}", .{ try a.u(0), try a.uint(1) });
-            p.space.segflush(try a.u(0), try a.uint(1)) catch |e| return segFail(e);
-            p.as.codeChanged(try a.u(0), try a.uint(1));
+            const sp = p.space.segflush(p.io, try a.u(0), try a.uint(1), p.codegen) catch |e| return segFail(e);
+            p.as.codeChanged(sp.lo, sp.hi - sp.lo);
             return ok(0);
         },
         .rendezvous => {

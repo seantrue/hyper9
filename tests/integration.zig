@@ -3272,6 +3272,158 @@ fn expectCArgs(e: Env, comptime name: []const u8, comptime args: []const u8, src
     try std.testing.expectEqual(0, r.code);
 }
 
+/// Builds tests/fixtures/segs/named.c and runs `script` in rc beside it.
+fn expectNamed(e: Env, flags: []const []const u8, script: []const u8, want: []const u8) !void {
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    try buildC(e, &s, "named", @embedFile("fixtures/segs/named.c"));
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.appendSlice(gpa, &.{ "--sandbox", s.path, "--timeout", "60s" });
+    try argv.appendSlice(gpa, flags);
+    try argv.appendSlice(gpa, &.{ "--rc", script });
+    const r = try run(e, argv.items);
+    defer r.deinit();
+    errdefer std.debug.print("named: {s}", .{r.err});
+    try std.testing.expectEqualStrings(want, r.out);
+}
+
+/// A segment `s` of four pages at 0x10000000.
+const mkseg = "mkdir '#g/s' && echo va 0x10000000 0x4000 >'#g/s/ctl'; ";
+
+test "a named segment is made, sized, written and read through #g [named-segments]" {
+    const e = try env(@src());
+    // segment(3)'s example, with an address that isn't on a page: the
+    // span is rounded out to pages, as 9front rounds it.
+    const r = try run(e, &.{ "--rc", "mkdir '#g/counter'; cat '#g/counter/ctl' >[2=1] | sed 's/.*: //'; echo va 0x10000ff0 0x20 >'#g/counter/ctl'; cat '#g/counter/ctl'; echo -n hello >'#g/counter/data'; dd -if '#g/counter/data' -bs 5 -count 1 >[2]/dev/null; echo; ls -p '#g'; ls -p '#g/counter'; rm -r '#g/counter'; ls '#g' | wc -l | tr -d ' '" });
+    defer r.deinit();
+    try std.testing.expectEqualStrings("segment not yet allocated\nva 0x10000000 0x2000\nhello\ncounter\nctl\ndata\n0\n", r.out);
+}
+
+test "two unrelated processes attach a named segment and see each other's writes [named-segments]" {
+    const e = try env(@src());
+    try expectNamed(e, &.{}, mkseg ++ "./named put s 100 A; ./named get s 100; ./named wait s 200 & sleep 0.2; ./named put s 200 B; wait; dd -if '#g/s/data' -bs 1 -skip 100 -count 1 >[2]/dev/null; echo", "get A\nwait B\nA\n");
+}
+
+test "a named segment outlives its creator and its removal [named-segments]" {
+    const e = try env(@src());
+    // Once it's removed its name is no segment's, so segattach looks for
+    // a class of that name and finds none.
+    try expectNamed(e, &.{}, mkseg ++ "./named hold s; ls '#g' | wc -l | tr -d ' '", "remove 0\nheld H\nagain: bad arg in system call\nunlisted\n0\n");
+}
+
+test "segattach of a named segment ignores va and len and fails on overlap [named-segments]" {
+    const e = try env(@src());
+    try expectNamed(e, &.{}, mkseg ++ "./named where s; ./named status s", "at 0x10000000\nagain: segments overlap\nsegbrk: device or object already in use\ndetach 0\nafter same\nShared\n");
+}
+
+test "a named segment is the same pages in a child started with exec [named-segments]" {
+    const e = try env(@src());
+    // With SG_CEXEC the new image doesn't have it, and its read faults.
+    try expectNamed(e, &.{}, mkseg ++ "./named exec s; ./named exec s cexec >[2]/dev/null || echo gone", "peek X\ngone\n");
+}
+
+test "a segment's mode is checked at segattach [named-segments]" {
+    const e = try env(@src());
+    try expectNamed(e, &.{}, mkseg ++ "echo -n R >'#g/s/data'; chmod 0 '#g/s'; ./named get s 0; chmod 444 '#g/s'; ./named put s 0 x; ./named ro s 0; ls -ld '#g/s' | sed 's/ .*//'", "segattach: permission denied\nsegattach: permission denied\nro R\nd-r--r--r--\n");
+}
+
+test "ctl refuses a second va, a bad span, and fixed [named-segments]" {
+    const e = try env(@src());
+    const r = try run(e, &.{ "--rc", "mkdir '#g/s'; for(l in 'va 0 4096' 'va 0x10000000 0' 'va 0xfffffffffffff000 8192' 'va 0x10000000 4096 fixed' 'frob 1 2' 'va 0x10000000 4096 sticky' 'va 0x20000000 4096') echo $l >[2=1] >'#g/s/ctl' | sed 's/.*: //'; cat '#g/s/ctl'; mkdir '#g/shared' >[2]/dev/null || echo refused; mkdir '#g/s' >[2]/dev/null || echo exists" });
+    defer r.deinit();
+    try std.testing.expectEqualStrings("bad arg in system call\nbad arg in system call\nbad arg in system call\npermission denied\nbad arg in system call\ndevice or object already in use\nva 0x10000000 0x1000\nrefused\nexists\n", r.out);
+}
+
+test "--memory caps what named segments hold, counted once [named-segments]" {
+    const e = try env(@src());
+    // Two processes write every page of one 32 MB segment under a limit
+    // that fits it once, and a second segment of 64 MB doesn't fit.
+    try expectNamed(e, &.{ "--memory", "48m" }, "mkdir '#g/s' '#g/t'; echo va 0x10000000 0x2000000 >'#g/s/ctl'; ./named fill s & ./named fill s; wait; echo va 0x20000000 0x4000000 >[2=1] >'#g/t/ctl' | sed 's/.*: //'", "fill 8192 bad 0\nfill 8192 bad 0\nvirtual memory allocation failed\n");
+}
+
+test "a read-only segment flushed is executable and still not writable [exec-segments]" {
+    const e = try env(@src());
+    try expectNamed(e, &.{"--codegen"}, mkseg ++ "./named code s $objtype", "segflush 0\ncode 42\nwrite faulted\n");
+}
+
+test "a 9front program builds a function at run time and calls it [exec-segments]" {
+    const e = try env(@src());
+    // Data, bss, and segattach's segments were never executable, so a
+    // program that generates code got an exec fault where 9front runs it.
+    try expectCArgs(e, "jit", " $objtype", @embedFile("fixtures/segs/jit.c"), &.{"--codegen"},
+        \\data unflushed -1
+        \\data 42
+        \\after exec faulted
+        \\other chunk -1
+        \\segflush stack 0
+        \\stack -1
+        \\segflush 0 0
+        \\segment 42
+        \\noexec -1
+        \\rewritten 43
+        \\flushes 0 15
+        \\sibling ran
+        \\
+    );
+}
+
+test "a plan's codegen line is printed and read back [exec-segments]" {
+    const e = try env(@src());
+    var s: Scratch = undefined;
+    try s.init();
+    defer s.deinit();
+    // On in the default profile, where the plan names the capability,
+    // and off under tight.
+    const on = try run(e, &.{ "--print", "echo" });
+    defer on.deinit();
+    try expectIn(on.out, "\ncodegen on\n");
+    try expectIn(on.out, " mem.codegen ");
+    const tight = try run(e, &.{ "--print", "--profile=tight", "echo" });
+    defer tight.deinit();
+    try expectIn(tight.out, "\ncodegen off\n");
+    try std.testing.expect(std.mem.indexOf(u8, tight.out, "mem.codegen") == null);
+    // The flags override the profile, and a plan read back says the same.
+    const flagged = try run(e, &.{ "--print", "--profile=tight", "--codegen", "echo" });
+    defer flagged.deinit();
+    try expectIn(flagged.out, "\ncodegen on\n");
+    // A plan names its engine, so it's read back on the one that wrote it.
+    var it = std.mem.tokenizeScalar(u8, e.engines, ',');
+    while (it.next()) |engine| {
+        const off = try runOn(e, engine, &.{ "--print", "--no-codegen", "echo" }, null);
+        defer off.deinit();
+        try expectIn(off.out, "\ncodegen off\n");
+        var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const back = try runOn(e, engine, &.{ "--plan", try scratchFile(&s, &pb, "plan", off.out), "--print" }, null);
+        defer back.deinit();
+        errdefer std.debug.print("{s}: {s}", .{ engine, back.err });
+        try expectIn(back.out, "\ncodegen off\n");
+        try std.testing.expect(std.mem.indexOf(u8, back.out, "mem.codegen") == null);
+    }
+}
+
+test "under the tight profile segflush succeeds and the code faults, and --codegen allows it [exec-segments]" {
+    const e = try env(@src());
+    // expectC's machine is --sandbox, the tight profile: without the
+    // capability segflush succeeds and nothing it names runs.
+    const off =
+        \\data unflushed -1
+        \\data -1
+        \\after exec faulted
+        \\other chunk -1
+        \\segflush stack 0
+        \\stack -1
+        \\segflush 0 0
+        \\segment -1
+        \\noexec -1
+        \\
+    ;
+    try expectCArgs(e, "jit", " $objtype >[2]/dev/null | sed 9q; exit ''", @embedFile("fixtures/segs/jit.c"), &.{}, off);
+    try expectCArgs(e, "jit", " $objtype >[2]/dev/null | sed 9q; exit ''", @embedFile("fixtures/segs/jit.c"), &.{ "--profile=default", "--no-codegen" }, off);
+    try expectCArgs(e, "jit", " $objtype | sed -n 2p", @embedFile("fixtures/segs/jit.c"), &.{"--codegen"}, "data 42\n");
+}
+
 test "alarm posts its note, a second replaces the first, and 0 cancels" {
     const e = try env(@src());
     // The call was missing, and its number killed the caller with

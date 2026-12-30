@@ -107,6 +107,7 @@ pub const devenv = @import("dev/env.zig");
 pub const devhstream = @import("dev/hstream.zig");
 pub const devhidx = @import("dev/hidx.zig");
 pub const devmachine = @import("dev/machine.zig");
+pub const devsegment = @import("dev/segment.zig");
 
 /// Whether this is the namespace kernel (src/nskernel.zig,
 /// design/epoch-0/namespace-kernel.md), which builds with H9_NSKERNEL and
@@ -147,6 +148,7 @@ comptime {
     devhstream.exportC();
     if (!nskernel) devhidx.exportC();
     if (!nskernel) devmachine.exportC();
+    if (!nskernel) devsegment.exportC();
     devsrv.exportC();
     devoverlay.exportC();
     kserve.exportC();

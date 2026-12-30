@@ -12,6 +12,31 @@ The work on this branch was directed by the fork's owner, called the contributor
 
 ## Contributions
 
+### 2026-12-29 — The `#g` segment device and code a program makes at run time (Claude Fable 5.2)
+
+**What the contributor asked for.** "implement the named-segments and exec-segments proposals", the two drafts from the entry below, after accepting them in conversation with three changes of their own: "Add sandbox, address flush, widen span."
+
+**What the AI did.** About 1,200 LOC in `src/`, unit tests included:
+
+- `src/namedseg.zig` (new, ~600 LOC): the per-machine table of named segments, their pages, modes and limits, and the calls the device makes into it.
+- `src/kern/dev/segment.zig` (new, ~340 LOC): the `#g` device: `mkdir` makes a segment, `ctl` sizes it, `data` reads and writes it.
+- `src/segment.zig`, `src/kern/mm.zig`, `src/abi/plan9/syscall.zig`, `src/abi/plan9/loader.zig` (~180 LOC): `segattach` by name, the pages kept across `exec`, and `segflush` making the flushed span executable.
+- `src/policy.zig`, `src/cli.zig`, `src/main.zig`, `src/machine.zig` (~85 LOC): the `mem.codegen` capability, `--codegen` and `--no-codegen`, and the plan's `codegen` line.
+- Tests: 12 integration cases (~150 LOC), two C fixtures (~325 LOC), and unit tests in the files above. Docs: ~30 LOC in MANUAL.md and `spec/`, and both proposals updated.
+
+**How it was checked.** The 12 tagged cases pass on macOS arm64 (hvf, hcpu), Linux amd64 (kvm, sud, hcpu), Windows amd64 (hcpu) and the web host. `zig build test` passes on the first three. The full integration suite was run on macOS only (one failure, the `setrlimit` case that fails without this change). The Linux, Windows and full macOS runs predate a last tidy-up of the device and weren't repeated; the tagged cases and unit tests were rerun on macOS after it. Both proposals are still `draft` and unsigned, so the tagged cases run only under `zig build proposal`.
+
+**Where the build departs from the drafts.** The AI changed both drafts to match what it built rather than the reverse: a named segment's pages are allocated when `va` is written, not on first touch; a segment owns its 64 KB chunks whole, so an attach can fail with "segments overlap"; exec-segments' Done criteria became integration cases instead of engine cases, and it now depends on named-segments. The contributor hasn't reviewed these changes.
+
+**Defects in the AI's work, and how each was caught.**
+
+- Host calls returned `c_long`, which is 32 bits on Windows. The Windows cross-compile caught it.
+- A segment directory always showed mode `r-xr-xr-x`, because the generic `stat` invents a directory's mode. The mode case caught it.
+- The device first kept names in a shared buffer indexed by process id, where two processes could collide. The AI found it rereading its own code; no test did.
+- Several new cases were wrong before the code was: rc redirections in the wrong order, `ls` quoting `#g` names, and a case that read a plan back on a different engine than printed it. Running them caught each.
+
+**Investigated and ruled out.** One unit test (`sync.test.sleep returns once its condition holds`) failed once on macOS and didn't fail again in later runs; it wasn't investigated.
+
 ### 2026-12-29 — Fixes found porting CPython 3.14 to 9front on arm64, two draft proposals (Claude Fable 5.2)
 
 **What the contributor asked for.** In order: research Python 3 for Plan 9, run an existing port under h9, then "Trial approach 1 to building an arm64 python 3 for 9front/hyper9", then "Change the target to Python 3.14, and continue until it works." Later: "Can you address signal/alarm issues by layering on top of notes?", "Fix failing tests", "Fix the h9 and runtime bugs", and "Propose a design for #g named segments, and writable-and-executable memory; attempt fixes for exclusive use, long refusal, EPIPE, and double shared segments", with builds and tests on Linux and Windows hosts, and then the web host. The contributor decided the three open points of the exec-segments draft: a sandbox capability, the flush addressed per engine, and a wider span.

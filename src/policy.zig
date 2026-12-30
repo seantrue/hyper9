@@ -74,6 +74,10 @@ pub const Policy = struct {
     /// (design/child-machines.md), `--children`. The tight profile masks
     /// it whatever this says.
     children: bool = false,
+    /// Whether a 9front process's segflush makes its span executable
+    /// (design/exec-segments.md), `--codegen` and `--no-codegen`; null
+    /// means the profile's default: on, and off under tight.
+    codegen: ?bool = null,
 };
 
 /// How a bound tree can be changed: not at all, on the host, in an
@@ -270,6 +274,7 @@ pub const Capability = enum {
     @"fs.write.scope",
     @"ipc.restrict",
     @"kernel.isolation",
+    @"mem.codegen",
     @"net.allow",
     @"net.disable",
     @"net.outbound",
@@ -290,6 +295,8 @@ pub const Plan = struct {
     timeout_ns: ?u64,
     pids: ?u32,
     cpus: ?u32,
+    /// Whether segflush makes memory executable (`mem.codegen`).
+    codegen: bool = true,
     /// The --net-allow patterns; empty means no allowlist.
     net_allow: []const NetPattern = &.{},
     /// The machine's resolved-name table, when a pattern names hosts.
@@ -638,6 +645,7 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
     // Child machines (design/child-machines.md) only with --children, and
     // never under the tight profile.
     const children = pol.children and !tight;
+    const codegen = pol.codegen orelse !tight;
     const write_req = pol.write orelse .overlay;
     const net = pol.net orelse (if (tight) NetMode.disable else .outbound);
 
@@ -976,6 +984,7 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
     const timeout = pol.timeout_ns orelse (if (tight) tight_timeout_ns else null);
     if (timeout != null) enforces.insert(.@"proc.timeout");
     if (children) enforces.insert(.@"proc.children");
+    if (codegen) enforces.insert(.@"mem.codegen");
 
     // Overlaid paths never reach the host, so the hardlink and res.disk
     // caveats are only for paths writable on the host.
@@ -1074,6 +1083,7 @@ pub fn compile(arena: std.mem.Allocator, in: Inputs, pol: Policy, err_msg: *[]co
         .timeout_ns = timeout,
         .pids = pol.pids,
         .cpus = pol.cpus,
+        .codegen = codegen,
         .net_allow = net_allow,
         .names = names,
         .resolves = name_patterns and net != .disable and !web,
@@ -1754,6 +1764,7 @@ pub const Lines = struct {
     write: u32 = 0,
     net: u32 = 0,
     devices: u32 = 0,
+    codegen: u32 = 0,
     memory: u32 = 0,
     pids: u32 = 0,
     cpus: u32 = 0,
@@ -1822,6 +1833,12 @@ pub const Spec = struct {
     /// The network mode the plan gets: its `net` line's, or its profile's.
     pub fn netMode(s: Spec) NetMode {
         return s.policy.net orelse if (s.policy.profile == .tight) .disable else .outbound;
+    }
+
+    /// Whether segflush makes memory executable: the plan's `codegen`
+    /// line, or its profile's default.
+    pub fn codegen(s: Spec) bool {
+        return s.policy.codegen orelse (s.policy.profile != .tight);
     }
 
     pub fn writeMode(s: Spec) WriteMode {
@@ -1912,6 +1929,7 @@ pub const Spec = struct {
         if (s.guest_tools) try w.writeAll(" guest-tools");
         if (p.children) try w.writeAll(" children");
         try w.writeAll("\n");
+        try w.print("codegen {s}\n", .{if (s.codegen()) "on" else "off"});
     }
 
     fn writeLimits(s: Spec, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -2161,6 +2179,10 @@ const PlanParser = struct {
                 try p.writable.append(a, w[2]);
                 try p.writable_lines.append(a, p.line);
             } else return p.fail("{s} '{s}': not {s}", .{ cmd, w[1], if (allow) "read or write" else "read" });
+        } else if (std.mem.eql(u8, cmd, "codegen")) {
+            const v = try p.one(w);
+            pol.codegen = if (std.mem.eql(u8, v, "on")) true else if (std.mem.eql(u8, v, "off")) false else return p.fail("codegen '{s}': not on or off", .{v});
+            p.s.lines.codegen = p.line;
         } else if (std.mem.eql(u8, cmd, "devices")) {
             pol.host_fs = false;
             pol.children = false;
@@ -2477,6 +2499,11 @@ const Narrowing = struct {
         if (by.policy.children and !base.policy.children) return n.widens("devices children", base.lines.devices, "no children");
         if (by.lines.devices > 0 and !by.policy.children) r.policy.children = false;
         if (!by.guest_tools) r.guest_tools = false;
+
+        // Generated code (design/exec-segments.md): only turned off.
+        const want_codegen = by.policy.codegen orelse !tight;
+        if (by.policy.codegen == true and !base.codegen()) return n.widens("codegen on", base.lines.codegen, "codegen off");
+        r.policy.codegen = base.codegen() and want_codegen;
 
         // Mounts: only ones the plan has, with an access no wider.
         var mounts = try a.dupe(mount.Mount, base.mounts);
@@ -3333,4 +3360,39 @@ test "narrowing takes lower limits, read-only paths, and fewer rules, and refuse
     try t.expectEqualStrings("cwd /c rw widens the plan's line 1: cwd /c ro", why);
     try t.expectError(error.Widens, narrow(a, ro, .{ .policy = .{ .net = .outbound } }, &why));
     try t.expectEqualStrings("net outbound widens the plan's line 2: net disable", why);
+}
+
+test "codegen is on by default and off under tight, and narrowing only turns it off [exec-segments]" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var err: PlanError = undefined;
+    var why: []const u8 = "";
+    // The profile's default, and a line or flag over it.
+    try t.expect((Spec{}).codegen());
+    try t.expect(!(Spec{ .policy = .{ .profile = .tight } }).codegen());
+    try t.expect((Spec{ .policy = .{ .profile = .tight, .codegen = true } }).codegen());
+    const on = try parsePlan(a, "codegen on\n", &err);
+    const off = try parsePlan(a, "profile default\ncodegen off\n", &err);
+    try t.expectEqual(@as(?bool, true), on.policy.codegen);
+    try t.expectEqual(@as(?bool, false), off.policy.codegen);
+    try t.expectError(error.Syntax, parsePlan(a, "codegen maybe\n", &err));
+    // Narrowing: off stays off, on can be turned off, and tight turns it off.
+    try t.expectError(error.Widens, narrow(a, off, .{ .policy = .{ .codegen = true } }, &why));
+    try t.expectEqualStrings("codegen on widens the plan's line 2: codegen off", why);
+    try t.expect(!(try narrow(a, off, .{}, &why)).codegen());
+    try t.expect((try narrow(a, on, .{}, &why)).codegen());
+    try t.expect(!(try narrow(a, on, .{ .policy = .{ .codegen = false } }, &why)).codegen());
+    try t.expect(!(try narrow(a, on, .{ .policy = .{ .profile = .tight } }, &why)).codegen());
+    // What's written reads back.
+    var out: std.Io.Writer.Allocating = .init(a);
+    try off.writePolicy(&out.writer);
+    try t.expect(std.mem.indexOf(u8, out.written(), "codegen off\n") != null);
+    // The compiled plan carries it, and the capability.
+    var msg: []const u8 = "";
+    const in: Inputs = .{ .mounts = &r_mounts, .cwd = "/w", .arch = .arm64 };
+    const d = try compile(a, in, .{}, &msg);
+    try t.expect(d.codegen and d.enforces.contains(.@"mem.codegen"));
+    const tt = try compile(a, in, .{ .profile = .tight }, &msg);
+    try t.expect(!tt.codegen and !tt.enforces.contains(.@"mem.codegen"));
 }

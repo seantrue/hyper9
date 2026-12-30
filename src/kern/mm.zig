@@ -1468,6 +1468,28 @@ pub const Mm = struct {
         try m.refreshRange(start, end);
     }
 
+    /// Adds execute permission to the VMAs with `label` in [start, end)
+    /// (9front's segflush, design/exec-segments.md). Holes, padding, and
+    /// other mappings there are left alone. Whether anything changed.
+    pub fn addExec(m: *Mm, start: u64, end: u64, label: u8) Error!bool {
+        if (start >= end) return false;
+        defer m.settle(false);
+        m.lockSpin();
+        defer m.lock.unlock();
+        const any = for (m.vmas.items) |v| {
+            if (v.start < end and v.end > start and v.label == label and !v.pad and !v.prot.exec) break true;
+        } else false;
+        if (!any) return false;
+        try m.splitAt(start);
+        try m.splitAt(end);
+        for (m.vmas.items) |*v| {
+            if (v.start >= start and v.end <= end and v.label == label and !v.pad) v.prot.exec = true;
+        }
+        m.merge();
+        try m.refreshRange(start, end);
+        return true;
+    }
+
     /// Whether a VMA holds `va`, for another thread than the one that
     /// changes the VMAs.
     pub fn mapped(m: *Mm, va: u64) bool {
@@ -2520,6 +2542,41 @@ test "a lazy mapping's pages wholly past its file's end aren't live" {
     try testing.expectEqual(@as(u64, 0x14000), v.liveEnd());
     v.src = null;
     try testing.expectEqual(@as(u64, 0x14000), v.liveEnd());
+}
+
+test "addExec marks a label's pages in a range, and whole-chunk ranges leave one mapping [exec-segments]" {
+    const gpa = testing.allocator;
+    var fake: FakeAs = .{ .base = 0, .mem = &.{} };
+    var m: Mm = .{
+        .gpa = gpa,
+        .engine = undefined,
+        .arch = .arm64,
+        .as = engine.AddressSpace.initFake(&fake, FakeAs.translate),
+    };
+    defer m.vmas.deinit(gpa);
+    const lo: u64 = 4 * chunk_size;
+    // A segment of two chunks, and beside it one with another label.
+    try m.vmas.append(gpa, .{ .start = lo, .end = lo + 2 * chunk_size, .prot = .rw, .label = 5 });
+    try m.vmas.append(gpa, .{ .start = lo + 2 * chunk_size, .end = lo + 3 * chunk_size, .prot = .rw, .label = 6 });
+
+    // segflush widens each small flush to its chunk, so sixteen in one
+    // chunk are the same range: one split, then nothing.
+    for (0..16) |i| {
+        const changed = try m.addExec(lo, lo + chunk_size, 5);
+        try testing.expectEqual(i == 0, changed);
+    }
+    try testing.expectEqual(@as(usize, 3), m.vmas.items.len);
+    try testing.expect(m.vmas.items[0].prot.exec and m.vmas.items[0].prot.write);
+    try testing.expectEqual(lo + chunk_size, m.vmas.items[0].end);
+    try testing.expect(!m.vmas.items[1].prot.exec);
+
+    // The rest of the segment joins it. Another label's pages in the
+    // range are left alone.
+    try testing.expect(try m.addExec(lo + chunk_size, lo + 3 * chunk_size, 5));
+    try testing.expectEqual(@as(usize, 2), m.vmas.items.len);
+    try testing.expectEqual(lo + 2 * chunk_size, m.vmas.items[0].end);
+    try testing.expect(m.vmas.items[0].prot.exec);
+    try testing.expect(!m.vmas.items[1].prot.exec);
 }
 
 test "maps joins a file mapping's pieces, and nothing else" {

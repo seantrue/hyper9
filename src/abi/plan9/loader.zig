@@ -241,7 +241,7 @@ pub fn inherited(old: *const segment.Space, as: engine.AddressSpace, spans: [3]s
 fn inheritable(v: kmm.Vma, spans: [3]segment.Span) bool {
     const l = segment.Label.get(v) orelse return false;
     const k = l.kindOf();
-    if (k != .shared and k != .memory) return false;
+    if (k != .shared and k != .memory and k != .named) return false;
     if (l.cexec) return false;
     for (spans) |sp| if (v.start < sp.hi and sp.lo < v.end) return false;
     return true;

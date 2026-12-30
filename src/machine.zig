@@ -45,6 +45,7 @@ const gfx = @import("gfx.zig");
 const hostpty = @import("hostpty.zig");
 const handles = @import("host/host.zig");
 const child = @import("child.zig");
+const namedseg = @import("namedseg.zig");
 
 pub const Status = union(enum) {
     /// The `exits` string; empty means success.
@@ -602,6 +603,13 @@ pub const Machine = struct {
             return c.job.m;
         }
 
+        /// The calling process's address layout, if it's a 9front
+        /// process, for the segment device's `va`.
+        pub fn layout(_: Caller) ?@import("abi/plan9/aout.zig").Layout {
+            const p: *Proc = @ptrCast(@alignCast(kern.aux() orelse return null));
+            return if (p.space) |*s| s.lay else null;
+        }
+
         /// What the machine device keys a machine's children by.
         pub fn key(c: Caller) usize {
             return @intFromPtr(c.job);
@@ -985,6 +993,7 @@ pub const Machine = struct {
         // it: they're its engine's memory, which may go next, and no
         // later machine may find them (#375).
         lsysvshm.forget(m.engine);
+        namedseg.forgetEngine(m.engine);
         lpagecache.forget(m.engine);
         // A child gives its reservation back to its parent
         // (design/child-machines.md); childGone then lets the parent's
@@ -1946,6 +1955,7 @@ pub const Machine = struct {
                 .as = p.as.?,
                 .space = &p.space.?,
                 .io = m.io,
+                .codegen = m.plan.codegen,
                 .trace = m.opts.trace,
                 .trace_lock = &p.job.trace_lock,
             };

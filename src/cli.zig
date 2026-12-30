@@ -30,7 +30,7 @@ pub const usage =
     \\           [--gfx[=noclip|=headless]] [--gfx-scale N] [--gfx-size WxH]
     \\           [--serve unix!PATH|tcp!HOST!PORT|ws://HOST:PORT[/PATH]]...
     \\           [--serve-root PATH] [--serve-token @FILE] [--serve-origin ORIGIN]...
-    \\           [--serve-net] [--children]
+    \\           [--serve-net] [--children] [--codegen | --no-codegen]
     \\           [--print] [--trace[=FILE]] [-v|--verbose]
     \\           [--] program [args...]
     \\       h9 [flags] --rc 'command' [args...]
@@ -116,6 +116,9 @@ pub const Config = struct {
     /// --children: the guest can start child machines
     /// (design/child-machines.md).
     children: bool = false,
+    /// --codegen, --no-codegen: whether segflush makes memory executable
+    /// (design/exec-segments.md); null is the profile's default.
+    codegen: ?bool = null,
     /// --no-guest-tools: leave out `#H/bin` and mask `#H`
     /// (design/epoch-0/guest-tools.md).
     guest_tools: bool = true,
@@ -206,6 +209,10 @@ pub fn parse(gpa: std.mem.Allocator, args: []const []const u8) Error!Config {
             c.guest_tools = false;
         } else if (flag(a, "--children")) {
             c.children = true;
+        } else if (flag(a, "--codegen")) {
+            c.codegen = true;
+        } else if (flag(a, "--no-codegen")) {
+            c.codegen = false;
         } else if (flag(a, "--gfx")) {
             gfx_window = true;
         } else if (flag(a, "--gfx=noclip")) {
@@ -414,6 +421,7 @@ pub fn flagSpec(c: Config) policy.Spec {
             .cwd_writable = if (c.sandbox != null) true else c.cwd_writable,
             .host_fs = c.host_fs,
             .children = c.children,
+            .codegen = c.codegen,
         },
         .guest_tools = c.guest_tools,
         .engine = if (c.engine == .auto) null else std.meta.stringToEnum(policy.EngineChoice, @tagName(c.engine)),
@@ -471,6 +479,7 @@ pub fn withPlan(gpa: std.mem.Allocator, c: Config, text: []const u8) Error!Confi
     r.cpus = p.policy.cpus;
     r.host_fs = p.policy.host_fs;
     r.children = p.policy.children;
+    r.codegen = p.policy.codegen;
     r.guest_tools = p.guest_tools;
     r.cwd = p.cwd;
     r.cwd_writable = p.policy.cwd_writable;

@@ -4,9 +4,9 @@ title: Executable segments after segflush
 status: draft
 created: 2026-12-28
 authors: [seantrue]
-depends: []
+depends: [named-segments]
 areas: [kern, plan9, engine, sandbox, cli, tests]
-branch: []
+branch: [py9-fixes]
 ---
 
 # Proposal: Executable segments after segflush
@@ -117,23 +117,24 @@ The guest wrote the bytes itself, through its own mapping, so the data side need
 
 ## Done criteria
 
-Engine cases in `tests/engines.zig`, tagged `[exec-segments]`, on every engine built in and for each architecture it runs:
+Integration cases, tagged `[exec-segments]`, which run on every engine built in for the host and its architecture; the first three build a C fixture in the guest (`tests/fixtures/segs/jit.c`, `named.c`):
 
-- [ ] `test "code written to a memory segment runs after segflush [exec-segments]"`
-- [ ] `test "code written to the data segment runs after segflush, and memory in another chunk doesn't [exec-segments]"`
-- [ ] `test "many small flushes in one chunk leave one mapping [exec-segments]"`
-- [ ] `test "an RFMEM sibling in guest code runs what another flushed [exec-segments]"`
-- [ ] `test "segflush on the stack succeeds and the stack still isn't executable [exec-segments]"`
-- [ ] `test "an SG_NOEXEC segment isn't executable after segflush [exec-segments]"`
-- [ ] `test "code rewritten and flushed again runs as rewritten [exec-segments]"`
-- [ ] `test "an rfork child runs what its parent flushed, and exec drops it [exec-segments]"`
-- [ ] `test "a read-only segment flushed is executable and still not writable [exec-segments]"`
+- [x] `test "a 9front program builds a function at run time and calls it [exec-segments]"`. One fixture, one line of output for each of:
+  - code written to the data segment faults before `segflush` and runs after it, in an `rfork` child, and memory in another chunk doesn't;
+  - a new image started with `exec` can't run what was at the flushed address;
+  - `segflush` on the stack succeeds and the stack still isn't executable;
+  - code written to a `memory` segment runs after `segflush`, and an `SG_NOEXEC` segment's doesn't;
+  - code rewritten and flushed again runs as rewritten;
+  - sixteen small flushes in one chunk each run;
+  - an `RFMEM` sibling in guest code runs what another flushed.
+- [x] `test "a read-only segment flushed is executable and still not writable [exec-segments]"`: a named segment filled through `data` and attached `SG_RONLY`.
+- [x] `test "under the tight profile segflush succeeds and the code faults, and --codegen allows it [exec-segments]"`
+- [x] `test "a plan's codegen line is printed and read back [exec-segments]"`
 
-Integration cases, the first two with a C fixture built in the guest:
+Unit tests:
 
-- [ ] `test "a 9front program builds a function at run time and calls it [exec-segments]"`
-- [ ] `test "under the tight profile segflush succeeds and the code faults, and --codegen allows it [exec-segments]"`
-- [ ] `test "a plan's codegen line is printed and read back, and narrowing only turns it off [exec-segments]"`
+- [x] `test "addExec marks a label's pages in a range, and whole-chunk ranges leave one mapping [exec-segments]"` (`src/kern/mm.zig`): many flushes in one chunk leave one mapping.
+- [x] `test "codegen is on by default and off under tight, and narrowing only turns it off [exec-segments]"` (`src/policy.zig`)
 
 `zig build integration -Dweb` runs the integration cases on the web host.
 
@@ -143,7 +144,7 @@ Integration cases, the first two with a C fixture built in the guest:
 
 1. `Policy.codegen`, the profiles' defaults, the flags, the plan line, `narrow`, and `--print`.
 2. `Space.segflush`: widen the span to chunks, clip it to each segment, and add execute permission, skipping the stack and `SG_NOEXEC` segments. Keep `SG_NOEXEC` in the segment's label.
-3. The exec-fault retry for a sibling with a stale TLB entry, on the hypervisor engines.
+3. The exec-fault retry for a sibling with a stale TLB entry, on the hypervisor engines: the machine's fault loop already re-enters on a fault its `Mm` permits, so this is a case (the `RFMEM` sibling) and no new code.
 4. The cases, [spec/kernel.md](../spec/kernel.md)'s `segattach` row and `segflush`, [spec/sandbox.md](../spec/sandbox.md)'s capability table, profiles, and plan lines, and MANUAL.md.
 
 ## Open issues

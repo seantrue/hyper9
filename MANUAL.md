@@ -664,6 +664,7 @@ profile default
 write overlay
 net outbound
 devices guest-tools
+codegen on
 
 # limits and the run
 # memory: the engine's default
@@ -677,7 +678,7 @@ run rc
 
 # What h9 builds from these lines (comments, not read back):
 # profile:  default
-# enforces: env.scrub fs.read.scope fs.write.overlay fs.write.scope ipc.restrict kernel.isolation net.outbound
+# enforces: env.scrub fs.read.scope fs.write.overlay fs.write.scope ipc.restrict kernel.isolation mem.codegen net.outbound
 # limits:   write=overlay net=outbound
 # devmask:  #C #U #ū #b #i #m
 # namespace:
@@ -961,6 +962,7 @@ kernel has. `intro(3)` introduces them, and each has its own page in section
 | `#U` | fs | `/`, `/mnt/term/...` | The host's file system, through the sandbox's checks. Masked after startup. |
 | `#O` | overlay | `/tmp`, ephemeral paths | h9's copy-on-write overlay in memory (chapter 22), and the unions `bind -r` and `bind -u` make (chapter 6) |
 | `#C` | cmd | | Host commands. Not built: they live on the [`host-cmd`](https://github.com/progrium/hyper9/tree/host-cmd) branch while [host-cmd](design/host-cmd.md) rethinks them. The letter stays masked. |
+| `#g` | segment | | Named memory segments, 9front's segment(3): `mkdir '#g/name'`, `echo va 0x10000000 0x4000 >'#g/name/ctl'`, then any process attaches it with `segattach(0, "name", 0, 0)` and they share its pages; `data` reads and writes them |
 | `#H` | htools | `/bin`, after the root's | h9's own commands: small rc scripts built into h9 that wrap its devices, read-only. Masked under `--no-guest-tools`. |
 | `#φ` | lfd | | Host file descriptors as channels; h9 uses it for unix-socket roots and an embedder's `.fd` mounts |
 | `#a`, `#D` | tls, ssl | | TLS and SSL record layers, for `tlsclient` and friends |
@@ -972,7 +974,7 @@ kernel has. `intro(3)` introduces them, and each has its own page in section
 
 9front's hardware devices aren't there: no `#S` disks, `#l` Ethernet, `#t`
 serial lines, `#v` VGA, or `#P` architecture, and no `#σ` shared-memory
-directory or named `#g` segments.
+directory.
 
 **The device mask.** After building the namespace, h9 tells the kernel that
 this machine may no longer attach some devices by name: `#U` and `#C`
@@ -2498,6 +2500,7 @@ Files and sandbox (chapters 22 and 23):
 | `--children` | Let the machine start child machines with its own `h9` (chapter 24); off by default, and masked under `--profile=tight` |
 | `--host-fs` | Show the whole host file system, read-only, at `/mnt/term` |
 | `--no-guest-tools` | Leave h9's own commands (`#H/bin`) off `/bin`, and mask `#H` |
+| `--codegen`, `--no-codegen` | Let a 9front program run code it writes, after `segflush`, or don't; on by default, off under `--profile=tight` and `--sandbox` (chapter 23) |
 | `--print` | Print the plan the flags compile to, and as comments what h9 builds from it, and exit without running (chapter 23) |
 
 Limits (chapter 24):
@@ -2736,6 +2739,7 @@ is not a boundary at all, and `auto` never chooses it — use it, with
 | Host commands (`#C`) | Masked | Masked | Masked |
 | Environment | Defaults plus `--env` | The same | The same |
 | Timeout | None | 10 minutes | 10 minutes |
+| Code a 9front program writes | Runs after `segflush` | Faults, unless `--codegen` | Faults, unless `--codegen` |
 | Memory, processes, CPUs | 1 GB, unlimited, unlimited | The same | The same |
 
 Explicit flags override the profile: `--profile=tight --net=outbound` gives
@@ -2747,6 +2751,7 @@ tight with a network.
 | --- | --- | --- |
 | `env.scrub` | The host environment isn't imported | Always |
 | `kernel.isolation` | System calls are answered by h9's kernel, not the host's | Always |
+| `mem.codegen` | A 9front program can run code it writes, once it calls `segflush` on it | Everything but `--profile=tight` and `--sandbox`; `--codegen`, `--no-codegen` |
 | `ipc.restrict` | Host sockets and pipes are reachable only through devices the policy controls | Always |
 | `fs.read.scope` | Only shared host paths can be read | Everything but `--host-fs` |
 | `fs.write.scope` | Only writable paths can be written | Always |
@@ -2780,6 +2785,7 @@ write overlay
 net disable
 allow write /Users/me/src/proj/out
 devices guest-tools
+codegen off
 
 # limits and the run
 memory 512M
@@ -2871,6 +2877,7 @@ run mk test
 | `profile`, `write`, `net`, `netallow` | `--profile`, `--write`, `--net`, `--net-allow` |
 | `allow read PATH`, `allow write PATH`, `deny read PATH` | `--readable`, `--writable`, `--read-deny` |
 | `devices [host-fs] [guest-tools]` | `--host-fs`, and the absence of `--no-guest-tools` |
+| `codegen on\|off` | `--codegen`, `--no-codegen`, or the profile's default |
 | `memory`, `pids`, `cpus`, `timeout`, `engine`, `arch`, `env NAME=VALUE` | The flags of the same names |
 | `cwd PATH rw\|ro` | `--cwd`, and whether it's writable |
 | `gfx window [noclip] [scale=N]`, `gfx headless [WxH]` | `--gfx`, `--gfx-scale`, `--gfx=headless`, `--gfx-size` |
@@ -2971,8 +2978,8 @@ A child is bounded by the machine that started it:
 - **Processes, CPUs, and time.** A child's processes count against every
   ancestor's `--pids`, its CPUs against the parent's `--cpus`, and its
   `--timeout` can't outlast the parent's.
-- **The rest.** The network policy, the device mask, and the profile can
-  only narrow, as a flag after `--plan` does (chapter 23). A child has
+- **The rest.** The network policy, the device mask, `codegen`, and the
+  profile can only narrow, as a flag after `--plan` does (chapter 23). A child has
   child machines of its own only with `--children`, and only if its parent
   has them.
 

@@ -39,6 +39,7 @@ Sandboxing is a `Policy` in `Machine.Options`: a set of capabilities, host paths
 | --- | --- |
 | `env.scrub` | The host environment is never imported |
 | `kernel.isolation` | Guest syscalls are served by drawterm's kernel |
+| `mem.codegen` | `segflush` gives its span execute permission, so a 9front program can run code it writes ([exec-segments](../design/exec-segments.md), [kernel.md](kernel.md#memory)). Without it `segflush` still succeeds and nothing a 9front process can write is executable. On in the default profile and off in `tight`; `--codegen` and `--no-codegen` override the profile. Linux processes are outside it |
 | `ipc.restrict` | Host sockets are reachable only through `#U` or `#I`, which the policy controls |
 | `fs.read.scope`, `fs.write.scope` | The namespace is an allowlist: only listed host paths are bound from `#U`, each read-only or read-write |
 | `fs.write.ephemeral` | Each path `scope` would make writable is a copy-on-write `#O` overlay over its `#U` tree instead; changes live in memory and vanish at exit |
@@ -195,7 +196,7 @@ With no sandbox flags the guest can work in the host cwd and nothing else:
 | Processes, CPU, timeout | Unlimited, so interactive sessions and long builds aren't cut off |
 | Terminal | `cons` and `consctl` only; no host ioctls such as `TIOCSTI` |
 
-`--profile=tight` differs in three ways: the cwd is read-only (an overlay under `--write=ephemeral`), `#I` is masked, and a default timeout of 10 minutes applies. Its root is an overlay and its `/tmp` private and writable, as in the default profile, since neither writes the host; `--write=scope` keeps a read-only root in either profile. `--sandbox DIR` is the tight profile with only DIR bound, read-write, as the cwd; the host cwd isn't bound.
+`--profile=tight` differs in four ways: the cwd is read-only (an overlay under `--write=ephemeral`), `#I` is masked, a default timeout of 10 minutes applies, and `mem.codegen` is off unless `--codegen` is given. Its root is an overlay and its `/tmp` private and writable, as in the default profile, since neither writes the host; `--write=scope` keeps a read-only root in either profile. `--sandbox DIR` is the tight profile with only DIR bound, read-write, as the cwd; the host cwd isn't bound.
 
 ### Discarded root changes
 
@@ -224,6 +225,7 @@ The syntax is namespace files': a word and its arguments, separated by blanks, `
 | `write none\|scope\|ephemeral\|overlay`, `net disable\|outbound\|enable`, `netallow PATTERN` | The write mode, the network mode, and each network pattern |
 | `allow read PATH`, `allow write PATH`, `deny read PATH` | `--readable`, `--writable`, and `--read-deny` |
 | `devices [host-fs] [guest-tools]` | All of `#U`, and `#H/bin`, h9's own commands; a word left out is off |
+| `codegen on\|off` | `mem.codegen`; narrowing a plan can turn it off and never on, so a child machine has it only if its parent does |
 | `memory SIZE`, `pids N`, `cpus N`, `timeout DURATION` | The limits |
 | `engine E`, `arch A` | The engine and the architecture |
 | `env NAME=VALUE` | A guest environment variable |
@@ -261,6 +263,7 @@ write overlay
 net disable
 allow write /Users/me/src/proj/out
 devices guest-tools
+codegen off
 
 # limits and the run
 memory 512M

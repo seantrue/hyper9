@@ -6,7 +6,7 @@ created: 2026-12-28
 authors: [seantrue]
 depends: []
 areas: [kern, plan9, tests]
-branch: []
+branch: [py9-fixes]
 ---
 
 # Proposal: Named segments in the segment device
@@ -43,16 +43,16 @@ A 9front process's segments are mappings in its `Mm` (`src/kern/mm.zig`), labell
 
 ### The device
 
-A native device `#g`, `src/kern/dev/segment.zig`, one table per machine.
+A native device `#g`, `src/kern/dev/segment.zig`, one table per machine, kept on the host side in `src/namedseg.zig`.
 
-- **Top directory.** Lists the segments. `create` with `DMDIR` adds one, with the creator as owner and the mode given; the name follows the rules for a file name and is at most 27 bytes, as a class name is. The names `shared` and `memory` are refused with `Ebadarg`, since they'd hide the classes. A plain file can't be created there. `remove` unlists the segment. `wstat` changes the mode and, for the owner, nothing else.
-- **`ctl`.** `va address length` sets the span once, rounded as 9front rounds it. The span must lie where `segattach` allows an attached segment for the architecture's layout (not at 0, below `USTKTOP`, at most `SEGMAXSIZE`), or the write fails with `Ebadarg`. A second `va` fails with `Einuse`. `fixed` fails with `Eperm`: a guest has no physical addresses to fix. `sticky` is accepted and means what it does without it, since h9 doesn't swap. Reading returns `va 0x%lux 0x%lux` and a newline, or fails with "segment not yet allocated".
+- **Top directory.** Lists the segments. `create` with `DMDIR` adds one, with the creator as owner and the mode given; the name follows the rules for a file name and is at most 27 bytes, as a class name is. The names `shared` and `memory` are refused with `Ebadarg`, since they'd hide the classes. A plain file can't be created there. `remove` unlists the segment. `wstat` changes the mode, for the owner, and nothing else.
+- **`ctl`.** `va address length` sets the span once, rounded as 9front rounds it. The span must lie where `segattach` allows an attached segment for the architecture's layout (not at 0, below `USTKTOP`, at most `SEGMAXSIZE`), or the write fails with `Ebadarg`. A second `va` fails with `Einuse`. `fixed` fails with `Eperm`: a guest has no physical addresses to fix. `sticky` is accepted and means what it does without it: every segment's pages are allocated at the `va` write, and h9 doesn't swap. Reading returns `va 0x%lux 0x%lux` and a newline, or fails with "segment not yet allocated".
 - **`data`.** Reads and writes the segment's bytes, bounded by its length; a read past the end returns 0 and a write past it fails with `Ebadarg`. The kernel reads and writes the pages itself. 9front runs a kernel process that attaches the segment to do it; h9's kernel reaches guest pages without an address space.
 - **Lifetime.** The table's entry and each attachment hold a reference. The pages are freed when the segment has been removed and the last address space has detached it. A segment that is never removed lives until the machine ends.
 
 ### The memory
 
-A named segment is a shared mapping that the device, not an address space, creates: a set of overlay pages with a reference of its own. Pages come zeroed on first touch, through `data` or through an attachment, and count once against `--memory` however many processes attach the segment. Running out at a touch is reported as any other mapping's is.
+A named segment is a shared mapping that the device, not an address space, creates: the pages of each 64 KB chunk its span touches, with a reference of its own, as a System V segment's are. They're allocated, zeroed, when `va` is written, as a `shared` segment's are when it's attached, so running out is an error from that write (`Enovmem`) and not a fault later. They count once against `--memory` however many processes attach the segment. Its chunks hold nothing else, so a process with something of its own in one of them can't attach it (`Esoverlap`).
 
 ### `segattach`
 
@@ -101,20 +101,27 @@ After that it behaves as a `shared` segment does: `rfork` children have the same
 
 Integration cases, tagged `[named-segments]`:
 
-- [ ] `test "a named segment is made, sized, written and read through #g [named-segments]"`: the manual page's example in rc, then `cat` of `data` and `ctl`.
-- [ ] `test "two unrelated processes attach a named segment and see each other's writes [named-segments]"`: a fixture started twice from rc.
-- [ ] `test "a named segment outlives its creator and its removal [named-segments]"`: attached, then removed from `#g`; the attacher still reads it, and a new `segattach` fails.
-- [ ] `test "segattach of a named segment ignores va and len and fails on overlap [named-segments]"`
-- [ ] `test "a named segment is the same pages in a child started with exec [named-segments]"`
-- [ ] `test "a segment's mode is checked at segattach [named-segments]"`
-- [ ] `test "ctl refuses a second va, a bad span, and fixed [named-segments]"`
-- [ ] `test "--memory caps what named segments hold, counted once [named-segments]"`: two processes touch all of one segment under a limit that fits it once.
+- [x] `test "a named segment is made, sized, written and read through #g [named-segments]"`: the manual page's example in rc, then `cat` of `data` and `ctl`.
+- [x] `test "two unrelated processes attach a named segment and see each other's writes [named-segments]"`: a fixture started twice from rc.
+- [x] `test "a named segment outlives its creator and its removal [named-segments]"`: attached, then removed from `#g`; the attacher still reads it, and a new `segattach` fails.
+- [x] `test "segattach of a named segment ignores va and len and fails on overlap [named-segments]"`
+- [x] `test "a named segment is the same pages in a child started with exec [named-segments]"`
+- [x] `test "a segment's mode is checked at segattach [named-segments]"`
+- [x] `test "ctl refuses a second va, a bad span, and fixed [named-segments]"`
+- [x] `test "--memory caps what named segments hold, counted once [named-segments]"`: two processes touch all of one segment under a limit that fits it once.
 
-Unit tests in `src/kern/dev/segment.zig` for the table (create, remove, references) and `ctl`'s parsing and range checks.
+Unit tests in `src/namedseg.zig`, where the table is, for it (create, remove, permission, the limit) and for `ctl`'s names and range checks:
+
+- [x] `test "the table: create, find, permission, remove [named-segments]"`
+- [x] `test "a machine holds at most max_segs segments [named-segments]"`
+- [x] `test "a span rounds as 9front's and stays where segattach allows [named-segments]"`
+- [x] `test "a name is a file name that fits a class and isn't one [named-segments]"`
+
+A segment's references are its chunks' pages', which need an engine: the integration cases cover them (removal while attached, `--memory`).
 
 ## Implementation
 
-1. Give a shared mapping's pages an owner that isn't an address space: a reference-counted set of overlays that the device creates and an `Mm` can insert.
+1. Give a shared mapping's pages an owner that isn't an address space: reference-counted chunk pages that the device creates and an `Mm` inserts (`Mm.insertShared`, with `Pages.release` to tell the table when one is let go).
 2. The device: table, directory, `ctl`, `data`.
 3. `segattach`'s lookup, permission check, and placement at the segment's address; `segbrk`'s refusal.
 4. The cases, [spec/kernel.md](../spec/kernel.md)'s device table and `segattach` row, and MANUAL.md.
@@ -122,5 +129,4 @@ Unit tests in `src/kern/dev/segment.zig` for the table (create, remove, referenc
 ## Open issues
 
 - **Checkpoints.** [checkpoint](checkpoint.md) saves address spaces. A named segment with no attachment at the time has to be saved from the table.
-- **`sticky`.** Accepting it and ignoring it is the simplest. It could instead allocate every page at the `va` write, for a program that wants the failure early.
 - **A default bind.** 9front has none. A POSIX runtime would bind `#g` itself; if that turns out to be every program, `/mnt/segment` could be bound at start.
